@@ -912,6 +912,9 @@ body.mcoldrag, body.mcoldrag * { cursor: col-resize !important; user-select: non
 .tip .ok { color: #5fd38d; } .tip .ko { color: var(--red); }
 /* infobulle Wowhead (objets, talents) : niveau d'objet, stats, effets aux couleurs du jeu */
 .wtt { color: #fff; }
+/* infobulle de talent (TALENT_TIPS) : description en jaune comme en jeu, « Rang suivant » en blanc */
+.wtt .ttd { color: #ffd100; max-width: 300px; margin-top: 2px; }
+.wtt .ttn { margin-top: 8px; }
 .tip .wtt b { display: inline; }
 .gtt .gl { display: flex; justify-content: space-between; gap: 14px; }
 .gtt .gl.gn { font-size: 12.5px; font-weight: 700; }

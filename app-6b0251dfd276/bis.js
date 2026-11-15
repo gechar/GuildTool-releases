@@ -106,20 +106,23 @@ function bisBuffs(x) {
   }
   return b;
 }
-// Talents passifs qui changent les stats (par nom, effet par rang) ; p* = % de l'attribut
+// Talents passifs qui changent les stats (par nom, effet par rang) ; p* = % de l'attribut. Valeurs des arbres de
+// Forever d'après la mise à jour du 7 novembre (TALENT_TIPS) ; bonus limités à une école ou à une forme : ignorés
 const BIS_TALENT_FX = {
-  "Cruelty": { crit: 1 }, "Malice": { crit: 1 }, "Conviction": { crit: 1 }, "Thundering Strikes": { crit: 1 }, "Killer Instinct": { crit: 1 },
-  "Lethal Shots": { crit: 1 }, "Sharpened Claws": { crit: 2 }, "Precision": { hit: 1 }, "Surefooted": { hit: 1 }, "Nature's Guidance": { hit: 1, shit: 1 },
-  "Divine Strength": { pStrength: 2 }, "Divine Intellect": { pIntellect: 2 }, "Heart of the Wild": { pIntellect: 4 }, "HUNTER:Lightning Reflexes": { pAgility: 3 },
-  "Demonic Embrace": { pStamina: 3 }, "Arcane Instability": { scrit: 1 }, "Tidal Mastery": { scrit: 1 }, "Elemental Precision": { shit: 2 },
-  "Suppression": { shit: 2 }, "Shadow Focus": { shit: 2 }, "Devastation": { scrit: 1 }, "Force of Will": { scrit: 1 }, "Spiritual Guidance": { sg: 5 },
+  "Cruelty": { crit: 1 }, "Malice": { crit: 1 }, "Conviction": { crit: 2, scrit: 2 }, "Thundering Strikes": { crit: 1, scrit: 1 },
+  "Lethal Attacks": { crit: 1 }, "Nature's Majesty": { crit: 2, scrit: 2 }, "Sharpened Claws": { crit: 3 },
+  "Precision": { hit: 1 }, "MAGE:Precision": { shit: 2 }, "Surefooted": { hit: 1 }, "Tidal Focus": { hit: 1, shit: 1 }, "Nature's Reach": { shit: 2 },
+  "Divine Strength": { pStrength: 2 }, "Divine Intellect": { pIntellect: 2 }, "Heart of the Wild": { pIntellect: 2 }, "HUNTER:Lightning Reflexes": { pAgility: 3 },
+  "Arcane Mind": { pIntellect: 2 }, "Mental Strength": { pIntellect: 2 }, "Ancestral Knowledge": { pIntellect: 2 }, "Living Spirit": { pSpirit: 5 },
+  "Demonic Embrace": { pStamina: 3 }, "SHAMAN:Toughness": { pStamina: 2 }, "Arcane Instability": { scrit: 1 }, "Tidal Mastery": { scrit: 1 },
+  "Suppression": { shit: 1 }, "Shadow Focus": { shit: 1 }, "Spiritual Guidance": { sg: 5 },
 };
 // talents d'un set : les siens s'il en a, sinon ceux de la spé
 const bisTalentsOf = (d, set) => (set && set.own ? set.talents : d.talents) || {};
 function bisTalentFx(cls, tals) {
   const fx = {};
   for (const [s, r] of Object.entries(tals || {})) {
-    const n = ((ST.spells || {})[s] || {}).n;
+    const n = talName(s);
     const e = n && (BIS_TALENT_FX[cls + ":" + n] || BIS_TALENT_FX[n]);
     if (!e || !r) continue;
     for (const [k, v] of Object.entries(e)) fx[k] = (fx[k] || 0) + v * r;
@@ -211,8 +214,7 @@ function bisTrees(cls, tals) {
   const trees = ref.trees.map(tr => ({ n: tr[0], icon: tr[1], cells: [], p: 0 }));
   for (const [s, pos] of Object.entries(ref.s)) {
     const r = +(tals[s] || 0);
-    const sp = (ST.spells || {})[s];
-    trees[pos[0] - 1].cells.push({ s: +s, r, m: pos[3] || 1, n: (sp && sp.n) || "", row: pos[1], col: pos[2], req: pos[4] ? [pos[4], pos[5]] : null });
+    trees[pos[0] - 1].cells.push({ s: +s, r, m: pos[3] || 1, n: talName(s), row: pos[1], col: pos[2], req: pos[4] ? [pos[4], pos[5]] : null });
   }
   // un talent par case (doublons d'anciens talents : le plus avancé, sinon le 1er)
   for (const t of trees) {
@@ -241,7 +243,7 @@ function bisTalentsValid(cls, tals) {
 function bisTalentsHtml(x, tals, editable) {
   const trees = bisTrees(x.cls, tals);
   ensureSpells(trees.flatMap(t => t.cells.map(c => c.s)));
-  const sicon = s => { const sp = (ST.spells || {})[String(s)]; return sp && sp.icon; };
+  const sicon = talIcon;
   const total = trees.reduce((a, t) => a + t.p, 0);
   const html = trees.map(t => {
     const rows = Math.max(7, ...t.cells.map(c => c.row));

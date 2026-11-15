@@ -1651,7 +1651,12 @@ function ensureWowhead(kind, ids, fetch) {
   fetch(missing.slice(0, 40)).then(res => { Object.assign(store, res); whLoading[kind] = false; render(); });
 }
 const ensureItems = ids => ensureWowhead("items", ids, x => api().item_info(x));
-const ensureSpells = ids => ensureWowhead("spells", ids, x => api().spell_info(x));
+// talents : nom, icône et description de chaque rang tirés du calculateur Wowhead Forever (talentref.js, à jour
+// avec les arbres) ; les autres sorts : infobulle Wowhead (cache)
+const talentTip = s => (typeof TALENT_TIPS !== "undefined" && TALENT_TIPS[String(s)]) || null;
+const talName = s => { const t = talentTip(s), sp = (ST.spells || {})[String(s)]; return (t && t[0]) || (sp && sp.n) || ""; };
+const talIcon = s => { const t = s && talentTip(s), sp = s && (ST.spells || {})[String(s)]; return (t && t[1]) || (sp && sp.icon) || null; };
+const ensureSpells = ids => ensureWowhead("spells", ids.filter(s => !talentTip(s)), x => api().spell_info(x));
 // Infobulle Wowhead nettoyée : texte et mise en forme seulement (pas de liens, scripts ni images)
 function whTipHtml(html) {
   const doc = new DOMParser().parseFromString(`<div>${html}</div>`, "text/html");
@@ -1922,8 +1927,7 @@ function emptyTalents(cls) {
   if (!ref) return [];
   const tabs = ref.trees.map(tr => ({ n: tr[0], t: [] }));
   for (const [s, pos] of Object.entries(ref.s)) {
-    const sp = (ST.spells || {})[s];
-    tabs[pos[0] - 1].t.push({ s: +s, r: 0, m: pos[3] || 1, n: (sp && sp.n) || "", row: pos[1], col: pos[2] });
+    tabs[pos[0] - 1].t.push({ s: +s, r: 0, m: pos[3] || 1, n: talName(s), row: pos[1], col: pos[2] });
   }
   return [{ active: true, empty: true, tabs }];
 }
@@ -1936,7 +1940,7 @@ function talentsHtml(u) {
   // icônes et infobulles des talents : sorts Wowhead (relevés Forever : n° de sort « s »)
   const sids = specs.flatMap(sp => asList(sp.tabs).flatMap(t => asList(t.t).map(x => x.s).filter(Boolean)));
   ensureSpells(sids);
-  const sicon = s => { const sp = s && (ST.spells || {})[String(s)]; return sp && sp.icon; };
+  const sicon = talIcon;
   // une spé à la fois : boutons Spec 1 / Spec 2 (Spec 2 grisé si aucune 2e spé relevée)
   let cur = memberSpec !== null && memberSpec < specs.length ? memberSpec : specs.findIndex(s => s.active);
   if (cur < 0) cur = 0;
@@ -2108,6 +2112,13 @@ function gearTipHtml(el) {
 function spellTip(id, el) {
   const sp = (ST.spells || {})[String(id)];
   const head = el && el.dataset.trank ? `<div class="wq">${L("Rank")} ${esc(el.dataset.trank)}</div>` : "";
+  // talent : comme la fenêtre de talents (description du rang pris, sinon du 1er ; puis celle du rang suivant)
+  const tt = talentTip(id);
+  if (tt) {
+    const [r, m] = String((el && el.dataset.trank) || "0/1").split("/").map(x => +x || 0), d = tt[2] || [];
+    const cur = d[Math.min(Math.max(r, 1), d.length) - 1] || "", next = r > 0 && r < m && d[r];
+    return `<div class="wtt"><b>${esc(tt[0])}</b>${head}<div class="ttd">${esc(cur)}</div>${next ? `<div class="ttn">${L("Next rank:")}</div><div class="ttd">${esc(next)}</div>` : ""}</div>`;
+  }
   if (sp && sp.tt) return whTipHtml(sp.tt) + head;
   return `<b>${esc((el && el.dataset.tname) || (sp && sp.n) || "")}</b>${head}`;
 }

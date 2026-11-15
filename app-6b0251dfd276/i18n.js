@@ -90,7 +90,7 @@ const FR = {
   "Not in the guild roster anymore": "N'est plus dans le roster de guilde",
   "Locked: already in {0} this lockout week.": "Verrouillé : déjà dans {0} ce lockout.",
   "Provided by:": "Fourni par :", "One air totem per shaman ({0} in group)": "Un totem d'air par chaman ({0} dans le groupe)",
-  "Active": "Actif", "Missing": "Manquant", "Item": "Objet", "Item Level": "Niveau d'objet", "Rank": "Rang",
+  "Active": "Actif", "Missing": "Manquant", "Item": "Objet", "Item Level": "Niveau d'objet", "Rank": "Rang", "Next rank:": "Rang suivant :",
   "Not signed for that event": "Pas inscrit à cet event", "This player has no Raid-Helper sign-up for the event of this comp.": "Ce joueur n'a pas d'inscription Raid-Helper pour l'event de cette compo.",
   "Click: place (selected comp, or first comp of an event signed) · Drag: place · Right-click: link": "Clic : placer (compo sélectionnée, ou 1re compo d'un event où il est inscrit) · Glisser : placer · Clic droit : lier",
   "Click: place (selected comp, or first comp of an event signed) · Drag: place · Right-click: spec": "Clic : placer (compo sélectionnée, ou 1re compo d'un event où il est inscrit) · Glisser : placer · Clic droit : spé",
