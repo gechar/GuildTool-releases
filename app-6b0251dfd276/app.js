@@ -24,7 +24,7 @@ let ST = null;          // état renvoyé par Python
 // droits : hors ligne ou officier = modifications permises ; membre connecté sans droits = lecture seule
 const canEdit = () => !ST || ST.canEdit !== false;
 const denyEdit = () => toast(L("Only the officers can change the comps, assigns and raids of the guild."), true);
-let absMode = false, absSel = new Set();   // calendrier : mode sélection des absences
+let absMode = false, absSel = new Set(), absWd = new Set();   // calendrier : mode sélection des absences (jours, colonnes)
 const absences = () => new Set((ST && ST.absences) || []);
 let U = null;           // unités de la semaine affichée
 let flash = null;
@@ -32,6 +32,11 @@ let addState = null;    // tuile « + » : { raid } une fois le raid choisi
 let expanded = null;    // Members : perso dont le volet est ouvert
 const UI = loadUI();
 
+// nom de la guilde en tête de fenêtre : écrit tout en majuscules (« TWO ») -> « Two »
+function niceTitle(t) {
+  t = String(t || "");
+  return /[A-Z]/.test(t) && t === t.toUpperCase() ? t.charAt(0) + t.slice(1).toLowerCase() : t;
+}
 function loadUI() {
   const d = { page: "comps", phase: PHASES.length - 1, tab: "signed", order: null, membersOrder: ["spec", "discord", "alpha", "level", "attendance"], week: null, selected: null, month: null,
               aComp: null, aTab: 0, aPhase: 0, setWin: null };
@@ -170,7 +175,8 @@ function myCompSpots(ev) {
 function buildUnits() {
   const roster = ST.roster, sel = selected(), signed = [], rest = [], byName = {};
   const events = new Set();
-  if (sel) { if (sel.event) events.add(sel.event); } else weekComps().forEach(c => c.event && events.add(c.event));
+  // tous les events des compos de la semaine : chaque rangée de compos a sa liste (renderList)
+  weekComps().forEach(c => c.event && events.add(c.event));
   // inscrits pas présents (absence, incertain) : dans Rest avec leur icône ; par perso, et par compte Discord (une
   // absence n'est pas toujours liée à un perso)
   const away = {}, awayTag = {}, awayUnl = [];
@@ -318,6 +324,19 @@ function autoPlace(u) {
     if (!ok) continue;
     const size = (raidByKey(comp.raid) || { size: 40 }).size;
     // les cases réservées (placeholders) restent libres pour un placement à la main
+    for (let s = 1; s <= size; s++) {
+      if (!comp.c[s] && !(comp.ph && comp.ph[s])) { comp.c[s] = u.name; flash = comp.id + ":" + s; commit(); return true; }
+    }
+  }
+  return false;
+}
+// Clic dans la liste d'une rangée : compo sélectionnée si elle est de la rangée, sinon la 1re de la rangée qui a une
+// case libre (jamais deux persos du même joueur dans une compo) ; cases réservées laissées libres
+function autoPlaceIn(u, comps) {
+  const sel = selected(), order = sel && comps.includes(sel) ? [sel, ...comps.filter(c => c !== sel)] : comps;
+  for (const comp of order.filter(canEditComp)) {
+    if (findInComp(comp, u.name) || rerollIn(comp, u.tag, u.name)) continue;
+    const size = (raidByKey(comp.raid) || { size: 40 }).size;
     for (let s = 1; s <= size; s++) {
       if (!comp.c[s] && !(comp.ph && comp.ph[s])) { comp.c[s] = u.name; flash = comp.id + ":" + s; commit(); return true; }
     }
@@ -513,7 +532,10 @@ function render() {
   else if (UI.page === "craft") renderCraft();
   else if (UI.page === "logs") renderLogs();
   else if (UI.page === "loots") renderLoots();
+  else if (UI.page === "settings") { /* contenu : syncSettingsPage */ }
   else renderMembers();
+  if (typeof syncSettingsPage === "function") syncSettingsPage();
+  if (typeof syncHelp === "function") syncHelp();
   saveUI();
 }
 
@@ -560,6 +582,23 @@ function setPhase(i) {
   api().set_phase(i);
   render();
 }
+// largeur du plus long libellé de lockout (mesurée une fois par langue, avec la police du titre)
+let lootWeekW = null;
+function lootWeekLabelW() {
+  if (lootWeekW && lootWeekW.lang === LANG) return lootWeekW.w;
+  const m = document.createElement("span"), t = $("#subTitle");
+  m.className = t.className;
+  Object.assign(m.style, { position: "absolute", visibility: "hidden", whiteSpace: "nowrap", minWidth: "0" });
+  t.parentElement.appendChild(m);
+  let w = 0;
+  const ws0 = weekStart(now());
+  for (let i = -60; i <= 8; i++) { m.innerHTML = weekLabelHtml(ws0 + i * WEEK); w = Math.max(w, m.offsetWidth); }
+  m.textContent = L("All lockouts"); w = Math.max(w, m.offsetWidth);
+  m.remove();
+  if (!w) return 0;
+  lootWeekW = { lang: LANG, w: Math.ceil(w) + 4 };
+  return lootWeekW.w;
+}
 // onglet Loots : vues affichées comme des onglets (même surbrillance que les onglets généraux)
 // ordre : Tables, Wishlist, Bislist, Compare, History
 const LOOT_VIEWS = [["boss", "Tables"], ["wish", "Wishlist"], ["bis", "Bislist"], ["role", "Compare"], ["all", "History"]];
@@ -580,7 +619,7 @@ function layoutLootSub() {
   const box = sub.getBoundingClientRect(), w = sel.offsetWidth, GAP = 14;
   const tabs = logs ? [$("#subTitle")] : [...$("#viewBtns").children], last = tabs.length && tabs[tabs.length - 1].getBoundingClientRect();
   const minL = last ? last.right - box.left + GAP : 0;
-  const right = (logs ? [$("#subInfo"), $("#tabLookBtn")] : [$("#navPrev"), $("#lootSearch"), $("#tabLookBtn")]).find(e => e && !e.hidden && e.offsetWidth);
+  const right = (logs ? [$("#subInfo"), $("#tabHelpBtn")] : [$("#navPrev"), $("#lootSearch"), $("#tabHelpBtn")]).find(e => e && !e.hidden && e.offsetWidth);
   const maxL = (right ? right.getBoundingClientRect().left - box.left : box.width) - GAP - w;
   sel.style.left = Math.max(0, Math.min(Math.max((box.width - w) / 2, minL), maxL)) + "px";
 }
@@ -649,6 +688,7 @@ function applyAppearance() {
   // Assigns : fond thématique (image du raid) à la place de l'image de fond générale
   const noBg = UI.page === "assigns" && a.assignNoBg;
   root.setProperty("--bg-alpha", a.bg && ST.bgUrl && !noBg ? (eff("bgAlpha") ?? 0.6) : 0);
+  root.setProperty("--bg-blur", eff("bgBlur") ?? 0);
   // couleurs d'alternance des lockouts (opacité 60 %)
   root.setProperty("--lock-a", (a.lockA || "#0e0f12") + "99");
   root.setProperty("--lock-b", (a.lockB || "#34363e") + "99");
@@ -656,9 +696,24 @@ function applyAppearance() {
   // fond thématique d'Assigns : même opacité que le fond général qu'il remplace
   root.setProperty("--assign-alpha", eff("bgAlpha") ?? 0.6);
   root.setProperty("--tabs-alpha", eff("tabsAlpha") ?? 1);
+  // barre du haut (et sous-onglets d'Assigns) : « Header opac/blur », indépendant des cadres (Frames)
+  root.setProperty("--hdr-alpha", eff("hdrAlpha") ?? 1);
+  root.setProperty("--hdr-glass", eff("hdrGlass") ?? 0);
+  const rgb = h => /^#[0-9a-f]{6}$/i.test(h || "") ? [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)).join(",") : null;
+  root.setProperty("--lock-a-rgb", rgb(a.lockA) || "14,15,18");
+  root.setProperty("--lock-b-rgb", rgb(a.lockB) || "52,54,62");
+  // Members : lignes (couleurs des lockouts par défaut) et barre d'en-tête (couleur des barres par défaut)
+  root.setProperty("--mrow-a-rgb", rgb(a.memRowA) || rgb(a.lockA) || "14,15,18");
+  root.setProperty("--mrow-b-rgb", rgb(a.memRowB) || rgb(a.lockB) || "52,54,62");
+  if (rgb(a.memHead)) root.setProperty("--mhead-rgb", rgb(a.memHead)); else root.removeProperty("--mhead-rgb");
   // Loots : fond des lignes et cadres ; Members : flou de l'image de fond des persos
   root.setProperty("--loot-alpha", a.lootAlpha ?? 0.85);
   root.setProperty("--loot-blur", a.lootBlur ?? 0);
+  // Settings > Phases & Raids : cadres des raids et des boss
+  root.setProperty("--ph-raid-a", a.phRaidA ?? 0.8);
+  root.setProperty("--ph-raid-b", a.phRaidB ?? 0);
+  root.setProperty("--ph-boss-a", a.phBossA ?? 1);
+  root.setProperty("--ph-boss-b", a.phBossB ?? 0);
   root.setProperty("--char-blur", a.charImgBlur ?? 0);
   // Members : fond des arbres de talents, image de fond des persos
   root.setProperty("--tal-bg", a.talentBg ?? 0.35);
@@ -700,21 +755,22 @@ function renderTop() {
   if (UI.page === "loots") renderViewBtns();
   document.body.classList.toggle("pg-loots", UI.page === "loots");
   document.body.classList.toggle("pg-logs", UI.page === "logs");
+  document.body.classList.toggle("pg-settings", UI.page === "settings");
   $("#phaseWheel").classList.toggle("ro", UI.page === "comps" && !ST.isAdmin);
   document.querySelectorAll(".ptab").forEach(b => b.classList.toggle("on", b.dataset.page === UI.page));
   // nom de la guilde (serveur Discord choisi, renommable par un officier)
-  $("#appTitle").textContent = ST.title || "Guild Tool";
+  $("#appTitle").textContent = niceTitle(ST.title || "Guild Tool");
   document.body.classList.toggle("readonly", ST.canEdit === false);
   // dernière synchro qui a vraiment changé quelque chose
-  const s = $("#syncStatus"), p2 = n => String(n).padStart(2, "0");
-  if (ST.lastError) { s.className = "st-line err"; s.innerHTML = `<i></i>${esc(ST.lastError.slice(0, 70))}`; s.title = ST.lastError; }
+  const s = $("#syncStatus"), p2 = n => String(n).padStart(2, "0"), sz = s.parentElement;
+  if (ST.lastError) { s.className = "st-line err"; s.innerHTML = `<i></i>${esc(ST.lastError.slice(0, 70))}`; sz.title = ST.lastError; }
   else if (ST.lastChange) {
     const d = new Date(ST.lastChange * 1000);
-    s.className = "st-line"; s.title = "";
+    s.className = "st-line"; sz.title = "";
     s.innerHTML = `<i></i><span class="ls">${esc(L("Last Sync"))}<br>${p2(d.getDate())}/${p2(d.getMonth() + 1)} - ${p2(d.getHours())}:${p2(d.getMinutes())}</span>`;
-  } else { s.className = "st-line warn"; s.innerHTML = `<i></i>${L("Not synced yet")}`; }
+  } else { s.className = "st-line warn"; s.innerHTML = `<i></i>${L("Not synced yet")}`; sz.title = ""; }
   // sous-barre
-  const nav = UI.page !== "members" && UI.page !== "craft" && UI.page !== "logs";
+  const nav = UI.page !== "members" && UI.page !== "craft" && UI.page !== "logs" && UI.page !== "settings";
   ["#navPrev", "#navNext", "#navToday"].forEach(id => { $(id).hidden = !nav; });
   $("#subTitle").hidden = UI.page === "loots" && !["role", "all"].includes(UI.lootTab || "all");
   requestAnimationFrame(layoutLootSub);
@@ -723,6 +779,7 @@ function renderTop() {
   $("#navAbsence").hidden = UI.page !== "calendar";
   $("#navEditComp").hidden = !(UI.page === "assigns" && assignComp());  $("#navAbsence").textContent = L(absMode ? "Confirm" : "Absence");
   $("#navAbsence").classList.toggle("confirm", absMode);
+  if (UI.page !== "loots") $("#subTitle").style.minWidth = "";
   if (UI.page === "comps") {
     const n = eventsInWeek(currentWeek()).length;
     $("#subTitle").innerHTML = weekLabelHtml(currentWeek());
@@ -742,10 +799,16 @@ function renderTop() {
     ["#navPrev", "#navNext"].forEach(id => { $(id).hidden = !week; });
     document.body.classList.toggle("lweek", week);
     if (UI.lootWeek) $("#subTitle").innerHTML = weekLabelHtml(UI.lootWeek); else $("#subTitle").textContent = L("All lockouts");
+    // largeur fixe = libellé le plus long (« All lockouts » ou un lockout de l'année) : le sélecteur de phase, calé
+    // dessus, ne bouge plus d'un lockout à l'autre
+    $("#subTitle").style.minWidth = lootWeekLabelW() + "px";
     renderLootFilter();
   } else if (UI.page === "logs") {
     $("#subTitle").textContent = L("Warcraft Logs");
     $("#subInfo").textContent = L("Reports of the guild on Warcraft Logs · click a report to open it · past events of the Calendar show their logs");
+  } else if (UI.page === "settings") {
+    $("#subTitle").textContent = "";
+    $("#subInfo").textContent = "";
   } else if (UI.page === "craft") {
     $("#subTitle").textContent = L("Crafts");
     $("#subInfo").textContent = L("All the recipes of the game (ProfDB export) · the four searches add up · hover a craft for its tooltip");
@@ -814,12 +877,18 @@ function phSlotHtml(comp, s, ph) {
   const icon = sicon ? `<img class="si" src="${sicon}" alt="">` : ph.k ? `<img class="si" src="icons/class_${ph.k.toLowerCase()}.jpg" alt="">`
     : ph.r ? `<img class="si" src="${ROLE_ICON[ph.r]}" alt="">` : "";
   const label = ph.s ? `${L(ph.s)}${ph.k ? " " + L(CLASS_NAME[ph.k] || "") : ""}` : ph.k ? L(CLASS_NAME[ph.k] || ph.k) : L(ph.r || "");
-  return `<div class="slot ph" data-slot="${comp.id}:${s}" data-ph="1" style="--c:${col}"><span class="bar"></span>${icon}<span class="nm">${esc(label)}</span></div>`;
+  // bordure en rgba (pas color-mix : html2canvas, image du post Discord, ne lit pas la couleur « color(srgb …) »)
+  const rgb = [1, 3, 5].map(i => parseInt(col.slice(i, i + 2), 16) || 0).join(",");
+  return `<div class="slot ph" data-slot="${comp.id}:${s}" data-ph="1" style="--c:${col};--cb:rgba(${rgb},.55)"><span class="bar"></span>${icon}<span class="nm">${esc(label)}</span></div>`;
 }
 function compHtml(comp) {
   const r = raidByKey(comp.raid) || phase().raids[0], LAY = LAYOUT[r.size];
   const all = [], roles = { Tank: 0, Healer: 0, Melee: 0, Ranged: 0 };
   let groups = "";
+  // groupe du chaman Windfury (les autres chamans posent les totems d'air de leur groupe)
+  const cls = [];
+  for (let s = 1; s <= r.size; s++) if (comp.c[s]) cls[s] = compUnit(comp, comp.c[s]).class;
+  const wfG = wfGroup(cls, r.size);
   for (let g = 0; g < r.size / 5; g++) {
     const members = [];
     let slots = "";
@@ -840,9 +909,9 @@ function compHtml(comp) {
       const pres = comp.event ? presOf(comp.event, name, u.tag) : null;
       slots += `<div class="slot${u.missing ? " missing" : ""}${flash === comp.id + ":" + s ? " flash" : ""}" data-slot="${comp.id}:${s}" data-name="${esc(name)}" style="--c:${CLASS_COLOR[u.class] || "#9a9ea9"}"><span class="bar"></span>${specImg(u)}<span class="nm">${nameHtml(u.display, true)}</span>${pres ? presIcon(pres) : ""}${warn}${lockBtn}</div>`;
     }
-    const gb = groupBuffs(members);
+    const gb = groupBuffs(members, wfG === g + 1);
     // titre à gauche, buffs du groupe à droite sur la même ligne (plus de « x/5 »)
-    groups += `<div class="grp"><div class="grp-h"><span>${L("Group")} ${g + 1}</span><span class="buffs">${GROUP_BUFFS.map((b, i) => gb.on[b.key] ? "" : buffImg(b, false, "g", i)).join("")}</span></div>${slots}</div>`;
+    groups += `<div class="grp"><div class="grp-h"><span>${L("Group")} ${g + 1}</span><span class="buffs">${GROUP_BUFFS.map((b, i) => gb.on[b.key] || gb.hide[b.key] ? "" : buffImg(b, false, "g", i)).join("")}</span></div>${slots}</div>`;
   }
   // buffs de raid (Trueshot Aura cachée sans chasseur Beastmastery / Survival), puis debuffs : à la suite s'ils tiennent
   // sur la même ligne, sinon en dessous (flex-wrap, bloc de debuffs insécable)
@@ -857,7 +926,7 @@ function compHtml(comp) {
     .map(x => buffImg(x.b, x.on, "d", x.i, x.d)).join("");
   const roleHtml = ROLE_ORDER.map(ro => `<span title="${L(ro)}"><img src="${ROLE_ICON[ro]}" alt="${ro}">${roles[ro]}</span>`).join("");
   const narrow = LAY.span === 1;
-  return `<div class="comp${UI.selected === comp.id ? " selected" : ""}${narrow ? " narrow" : ""}${canEditComp(comp) ? " mine" : ""}" data-comp="${comp.id}" data-span="${LAY.span}" style="grid-column:span ${LAY.span};--bg-img:${r.bg ? `url('${r.bg}')` : "none"}">
+  return `<div class="comp${UI.selected === comp.id ? " selected" : ""}${narrow ? " narrow" : ""}${canEditComp(comp) ? " mine" : ""}" data-comp="${comp.id}" data-span="${LAY.span}" style="--span:${LAY.span};--bg-img:${r.bg ? `url('${r.bg}')` : "none"}">
     <div class="comp-h">
       <div class="evwrap${comp.event ? "" : " none"}"><span class="evtitle"><i class="tri"></i><b>${esc(eventTitle(comp.event))}</b></span><button class="evhit" data-evmenu="${comp.id}" title="${L("Link this comp to another event of the week")}"></button></div>
       ${comp.commu ? `<span class="cbadge" data-help="Community event comp: made by the creator of the event (or an officer).">${L("Commu")}</span>` : ""}${socialBadge(comp)}<button class="ib" data-assign="${comp.id}" data-help="${L("Assigns of this comp")}">${ASSIGN_SVG}</button>
@@ -943,8 +1012,9 @@ function placeCrop(el, W, H) {
 const placeCrops = root => (root || document).querySelectorAll("[data-cimg]").forEach(el => placeCrop(el));
 const cropAttr = r => r ? [r.x, r.y, r.w, r.h, r.a ?? 1, r.b ?? 0].join(",") : "";
 // image de fond d'un raid (la même que dans Settings > Phases & Raids)
-const raidBgUrl = r => r.custom ? (ST.raidImages[r.key] || {}).bg : `img/bg_${r.key}.jpg`;
-const raidBlurUrl = r => r.custom ? (ST.raidImages[r.key] || {}).blur : `img/bg_${r.key}_blur.jpg`;
+// image choisie dans Settings (tout raid), sinon celle d'origine (raids de base)
+const raidBgUrl = r => (ST.raidImages[r.key] || {}).bg || (r.custom ? undefined : `img/bg_${r.key}.jpg`);
+const raidBlurUrl = r => (ST.raidImages[r.key] || {}).blur || (r.custom ? undefined : `img/bg_${r.key}_blur.jpg`);
 
 // Ordre d'affichage des compos : Main avant communautaires, puis raid 20 > 40 > 10, puis date de l'event (sans event : à la fin)
 const SIZE_RANK = { 20: 0, 40: 1, 10: 2 };
@@ -1003,12 +1073,34 @@ function layoutComps(box) {
   }
 }
 
+// Rangées de compos : les compos Main du même raid le même jour côte à côte (une seule liste d'inscrits pour elles) ;
+// les autres (communautaires, sans event) chacune sur sa rangée. Ordre : celui de sortedComps
+let ROWS = [];
+function compRows(list) {
+  const rows = [], byKey = new Map();
+  for (const c of list) {
+    const ev = c.event && eventById(c.event);
+    const key = !c.commu && ev && ev.start ? c.raid + "|" + ymd(ev.start) : "c:" + c.id;
+    let row = byKey.get(key);
+    if (!row) { row = { key, raid: c.raid, comps: [] }; byKey.set(key, row); rows.push(row); }
+    row.comps.push(c);
+  }
+  return rows;
+}
 function renderComps() {
   const box = $("#comps"), scroll = box.scrollTop;
   // compos cachées (œil barré) : visibles des officiers (et du créateur de l'event, compo communautaire) seulement
-  box.innerHTML = sortedComps(weekComps().filter(canSeeComp)).map(compHtml).join("") + tileHtml();
-  layoutComps(box);
+  ROWS = compRows(sortedComps(weekComps().filter(canSeeComp)));
+  const tile = tileHtml();
+  box.innerHTML = ROWS.map((row, i) => `<div class="crow" data-crow="${i}"><div class="crow-comps">${row.comps.map(compHtml).join("")}</div>`
+    + `<div class="crow-list" data-crow="${i}"><div class="clgrid"></div></div></div>`).join("")
+    + (tile ? `<div class="crow tilerow"><div class="crow-comps">${tile}</div></div>` : "");
   flowRaidBuffs(box);
+  // compos passées à la ligne : leur zone ramenée à leur largeur réelle (le tableau prend toute la place restante)
+  box.querySelectorAll(".crow:not(.tilerow) .crow-comps").forEach(c => {
+    const right = Math.max(0, ...[...c.children].map(x => x.offsetLeft + x.offsetWidth)) - c.offsetLeft;
+    if (right > 0) c.style.width = right + "px";
+  });
   document.body.classList.toggle("cc-mine", weekComps().some(canEditComp));
   box.scrollTop = scroll;
   flash = null;
@@ -1040,7 +1132,7 @@ function flowRaidBuffs(root) {
   }
 }
 let flowTimer = null;
-window.addEventListener("resize", () => { clearTimeout(flowTimer); flowTimer = setTimeout(() => { if (UI.page === "comps") renderComps(); else if (UI.page === "calendar") { calFit(); fitDayNotes(); } }, 150); });
+window.addEventListener("resize", () => { clearTimeout(flowTimer); flowTimer = setTimeout(() => { if (UI.page === "comps") { renderComps(); renderList(); } else if (UI.page === "calendar") { calFit(); fitDayNotes(); } }, 150); });
 // calendrier : largeur suivie tout de suite (sans attendre la fin du redimensionnement)
 window.addEventListener("resize", () => { if (UI.page === "calendar") calFit(); });
 
@@ -1089,65 +1181,98 @@ function chipsHtml(order) {
   return order.map((k, i) => (i ? '<span class="gt">›</span>' : "") + `<span class="chip" data-chip="${k}"><span class="gr">:::</span>${L(SORT_LABEL[k])}</span>`).join("");
 }
 
+// Liste des inscrits de chaque rangée, en tableau : Tank | Heal | Melee | Ranged (inscrits aux events de la rangée) |
+// Reserve (inscrits sans spé, puis le reste de la guilde, en-têtes comme l'ancienne liste) ; chaque colonne défile seule.
+// Un perso placé dans une compo de la rangée disparaît de sa liste ; placé dans une autre rangée du même raid : montré,
+// marqué « locked » (doublon permis, signalé). LISTU = persos des listes (data-row = index)
+let LISTU = [];
+const LIST_COLS = [["Tank", "Tank"], ["Healer", "Heal"], ["Melee", "Melee"], ["Ranged", "Ranged"]];
+// compo du même raid, hors de cette rangée, où est le perso
+function lockOutside(name, raid, comps) {
+  if (!name || name.startsWith("~")) return null;
+  for (const comp of weekComps()) {
+    if (comps.includes(comp) || comp.raid !== raid) continue;
+    const slot = findInComp(comp, name);
+    if (slot) return { comp, slot };
+  }
+  return null;
+}
+function listRowHtml(u) {
+  let rt = "";
+  if (u.lock) rt = `<span class="rt locked" data-lock="${lockAttr(u.lock)}">${L("locked")}</span>`;
+  else if (u.already) rt = `<span class="rt already">${esc(u.alreadyShort)}</span>`;
+  else if (u.unlinked) rt = `<span class="rt unlinked">${L("Unlinked")}</span>`;
+  else if (u.status && u.status !== "primary" && !PRES_SVG[u.status]) rt = `<span class="rt ${u.status}">${L(STATUS_TEXT[u.status] || u.status)}</span>`;
+  // présence : absent / incertain (Rest), en retard (Signed)
+  if (u.pres) rt = presIcon(u.pres) + rt;
+  else if (!u.signed && !u.spec) rt = `<span class="rt nospec">${L("no spec")}</span>`;
+  const i = LISTU.push(u) - 1;
+  return `<div class="row" data-row="${i}" data-name="${esc(u.name)}" style="--c:${CLASS_COLOR[u.class] || "#9a9ea9"}">${specImg(u, '<span class="ci"></span>')}<span class="nm">${nameHtml(u.display, true)}</span><span class="dt">${esc(discordName(u))}</span>${rt}</div>`;
+}
+// tableau des inscrits de chaque rangée = sa partie visible (rangée plus haute que l'écran : en-têtes et noms toujours
+// en vue en faisant défiler ses compos), 140 px au moins
+function pinLists() {
+  const box = $("#comps");
+  if (!box || UI.page !== "comps") return;
+  const vb = box.getBoundingClientRect();
+  box.querySelectorAll(".crow-list").forEach(el => {
+    const g = el.querySelector(".clgrid"), r = el.getBoundingClientRect();
+    if (!g) return;
+    const top = Math.max(r.top, vb.top), bot = Math.min(r.bottom, vb.bottom);
+    const h = Math.min(r.height, Math.max(140, bot - top));
+    g.style.height = h + "px";
+    g.style.top = Math.max(0, Math.min(r.height - h, vb.top - r.top)) + "px";
+  });
+}
+$("#comps").addEventListener("scroll", pinLists, { passive: true });
 function renderList() {
-  const sel = selected(), counts = { signed: 0, rest: 0 }, visible = [];
-  for (const key of ["signed", "rest"]) for (const u of U[key]) {
-    const hidden = sel ? findInComp(sel, u.name) : isPlaced(u.name);
-    if (hidden) continue;
-    counts[key]++;
-    if (key !== UI.tab) continue;
-    visible.push(u);
-    u.lock = sel ? lockoutOf(u.name, sel.raid, sel) : null;
-    const a = alreadyIn(u);
-    u.already = a ? L("Already in {0} with {1}", compLabel(a.comp), unitFor(a.name).display) : null;
-    u.alreadyShort = a ? L("already in {0}", compLabel(a.comp)) : null;
-  }
-  document.querySelectorAll(".stab").forEach(b => {
-    b.classList.toggle("on", b.dataset.tab === UI.tab);
-    b.querySelector("span").textContent = counts[b.dataset.tab];
-  });
-  const st = $("#selText");
-  st.textContent = sel ? L("Selected: {0} · {1}", compLabel(sel), eventTitle(sel.event)) : L("All events of the week");
-  st.classList.toggle("on", !!sel);
+  LISTU = [];
   document.querySelector('[data-chipbar="order"]').innerHTML = chipsHtml(UI.order);
-  sortUnits(visible, UI.order);
-  const primary = UI.order[0], groupCount = {};
-  visible.forEach(u => { const h = HEAD[primary](u); groupCount[h] = (groupCount[h] || 0) + 1; });
-  // groupes : en-tête + persos ; tri par rôle : ligne verticale de la couleur du rôle, de son icône au dernier perso
-  let html = "", last = null;
-  visible.forEach((u, i) => {
-    const h = HEAD[primary](u);
-    if (h !== last) {
-      const role = primary === "spec" && ROLE_ICON[h];
-      html += (last !== null ? "</div>" : "") + `<div class="lgrp${role ? " rline" : ""}"${role ? ` style="--rc:${ROLE_COLOR[h] || "#9a9ea9"}"` : ""}>`
-        + headerHtml(primary, h, groupCount[h]);
-      last = h;
+  const flat = UI.order.filter(k => k !== "spec");
+  ROWS.forEach((row, ri) => {
+    const box = document.querySelector(`.crow-list[data-crow="${ri}"] .clgrid`);
+    if (!box) return;
+    const evs = new Set(row.comps.map(c => c.event).filter(Boolean));
+    const placed = n => row.comps.some(c => findInComp(c, n));
+    const mark = u => {
+      const v = { ...u, lock: lockOutside(u.name, row.raid, row.comps) };
+      let a = null;
+      if (u.tag) for (const c of row.comps) { const n = rerollIn(c, u.tag, u.name); if (n) { a = { comp: c, name: n }; break; } }
+      v.already = a ? L("Already in {0} with {1}", compLabel(a.comp), unitFor(a.name).display) : null;
+      v.alreadyShort = a ? L("already in {0}", compLabel(a.comp)) : null;
+      return v;
+    };
+    const signed = U.signed.filter(u => [...u.events].some(e => evs.has(e)) && !placed(u.name)).map(mark);
+    const reserve = signed.filter(u => !ROLE_ORDER.includes(u.role)).concat(U.rest.filter(u => !placed(u.name)).map(mark));
+    let html = "";
+    for (const [role, label] of LIST_COLS) {
+      const list = signed.filter(u => u.role === role);
+      sortUnits(list, flat);
+      html += `<div class="clcol" style="--rc:${ROLE_COLOR[role]}"><div class="clh"><img src="${ROLE_ICON[role]}" alt=""><span>${L(label)}</span><span class="n">${list.length}</span></div>`
+        + `<div class="clbody">${list.map(listRowHtml).join("")}</div></div>`;
     }
-    let rt = "";
-    if (u.lock) rt = `<span class="rt locked" data-lock="${lockAttr(u.lock)}">${L("locked")}</span>`;
-    else if (u.already) rt = `<span class="rt already">${esc(u.alreadyShort)}</span>`;
-    else if (u.unlinked) rt = `<span class="rt unlinked">${L("Unlinked")}</span>`;
-    else if (u.status && u.status !== "primary" && !PRES_SVG[u.status]) rt = `<span class="rt ${u.status}">${L(STATUS_TEXT[u.status] || u.status)}</span>`;
-    // présence : absent / incertain (Rest), en retard (Signed)
-    if (u.pres) rt = presIcon(u.pres) + rt;
-    else if (!u.signed && !u.spec) rt = `<span class="rt nospec">${L("no spec")}</span>`;
-    html += `<div class="row" data-row="${i}" data-name="${esc(u.name)}" style="--c:${CLASS_COLOR[u.class] || "#9a9ea9"}">${specImg(u, '<span class="ci"></span>')}<span class="nm">${nameHtml(u.display, true)}</span><span class="dt">${esc(discordName(u))}</span>${rt}</div>`;
+    // réserve : groupes du critère de tri principal (rôles par défaut), comme l'ancienne liste
+    sortUnits(reserve, UI.order);
+    const primary = UI.order[0], groupCount = {};
+    reserve.forEach(u => { const h = HEAD[primary](u); groupCount[h] = (groupCount[h] || 0) + 1; });
+    let rh = "", last = null;
+    for (const u of reserve) {
+      const h = HEAD[primary](u);
+      if (h !== last) {
+        const role = primary === "spec" && ROLE_ICON[h];
+        rh += (last !== null ? "</div>" : "") + `<div class="lgrp${role ? " rline" : ""}"${role ? ` style="--rc:${ROLE_COLOR[h] || "#9a9ea9"}"` : ""}>` + headerHtml(primary, h, groupCount[h]);
+        last = h;
+      }
+      rh += listRowHtml(u);
+    }
+    if (last !== null) rh += "</div>";
+    html += `<div class="clcol reserve"><div class="clh"><span>${L("Reserve")}</span><span class="n">${reserve.length}</span></div><div class="clbody">${rh}</div></div>`;
+    // défilement de chaque colonne gardé d'un rendu à l'autre
+    const keep = [...box.querySelectorAll(".clbody")].map(b => b.scrollTop);
+    box.innerHTML = html;
+    box.querySelectorAll(".clbody").forEach((b, k) => { b.scrollTop = keep[k] || 0; });
   });
-  if (last !== null) html += "</div>";
-  if (!visible.length) {
-    const msg = UI.tab === "rest" ? L("No other level {0}+ in the guild roster.", ST.minLevel)
-      : !eventsInWeek(currentWeek()).length ? L("No Raid-Helper event this lockout week.")
-      : L("No sign-ups left. Link a comp to an event (arrow next to its title) to see its sign-ups.");
-    html = `<div class="empty-list">${msg}</div>`;
-  }
-  const list = $("#list"), scroll = list.scrollTop;
-  list.innerHTML = html;
-  // pseudos Discord alignés à gauche, juste après le nom de perso le plus long
-  const nms = [...list.querySelectorAll(".row .nm")];
-  const right = Math.max(0, ...nms.map(n => n.offsetLeft + n.offsetWidth));
-  nms.forEach(n => { n.style.minWidth = (right - n.offsetLeft) + "px"; });
-  list.scrollTop = scroll;
-  list._visible = visible;
+  pinLists();
 }
 
 // ---------- Calendar : défilement continu, d'octobre 2026 (pas avant) à 12 mois après le mois actuel
@@ -1185,7 +1310,9 @@ function renderCalendar() {
   for (const ev of sortedEvents()) (byDay[ymd(ev.start)] = byDay[ymd(ev.start)] || []).push(ev);
   for (const k in byDay) byDay[k].sort(dayEvOrder);
   let head = '<div class="cal-head">';
-  for (let d = 0; d < 7; d++) head += `<span>${new Date(2026, 0, 5 + d).toLocaleString(LOC(), { weekday: "long" })}</span>`;
+  // en-têtes des colonnes : mode absence = clic pour tous les jours de la colonne ; rouge = absent par défaut
+  const wdOn = absMode ? absWd : new Set(ST.absWeekdays || []);
+  for (let d = 0; d < 7; d++) head += `<span${absMode ? ` class="wdpick${wdOn.has(d) ? " on" : ""}" data-absdow="${d}" data-help="${esc(L("Absent every {0} (from today): click again to cancel. A day can still be unselected alone.", new Date(2026, 0, 5 + d).toLocaleString(LOC(), { weekday: "long" })))}"` : wdOn.has(d) ? ' class="wdabs"' : ""}>${new Date(2026, 0, 5 + d).toLocaleString(LOC(), { weekday: "long" })}</span>`;
   head += "</div>";
   let html = "", rows = 0;
   for (let w0 = new Date(start); w0 <= end; w0.setDate(w0.getDate() + 7)) {
@@ -1220,14 +1347,15 @@ function renderCalendar() {
     html += "</div>";
     rows++;
   }
-  const old = $("#calWeeks"), keep = old ? old.scrollTop : null;
+  // position gardée en semaines (pas en pixels) : la hauteur des semaines change quand l'en-tête grandit (mode absence)
+  const old = $("#calWeeks"), oldRow = old && parseFloat(old.style.getPropertyValue("--rowh")), keep = old ? old.scrollTop : null;
   $("#cal").innerHTML = head + `<div class="calweeks" id="calWeeks">${html}</div>`;
   $("#cal").classList.toggle("selecting", absMode);
   fitDayNotes();
   calFit();
   const box = $("#calWeeks");
   if (UI.calJump) { calScrollTo(UI.calJump); UI.calJump = null; }
-  else if (keep !== null) box.scrollTop = keep;
+  else if (keep !== null) box.scrollTop = oldRow ? keep / oldRow * (parseFloat(box.style.getPropertyValue("--rowh")) || oldRow) : keep;
   else calScrollTo(calClamp(new Date().getFullYear() * 100 + new Date().getMonth()));
   box.addEventListener("scroll", calScrolled, { passive: true });
   calScrolled();
@@ -1242,6 +1370,7 @@ function calFit() {
   box.style.setProperty("--rowh", rowh + "px");
   if (pos !== null && old !== rowh) box.scrollTop = pos * rowh;
   cal.style.maxWidth = Math.round(7 * CAL_RATIO * rowh + box.offsetWidth - box.clientWidth) + "px";
+  cal.style.setProperty("--sbw", (box.offsetWidth - box.clientWidth) + "px");
 }
 // ---------- Menu d'un jour (survol) : boutons d'1/4 de case, empilés, défilants
 //   Note (tous, partagée avec la guilde) · +Event Main Raid (officiers) · event communautaire (tous) ·
@@ -1526,6 +1655,44 @@ function openWeek(ts, eventId) {
 }
 
 // ---------- Members
+// (officier) pseudo Discord d'un perso : la case devient un champ, suggestions = membres du serveur Discord (pseudo
+// unique et nom affiché, trouvés par l'un ou l'autre) ; Entrée = enregistrer, Échap = annuler, vide = retirer
+function openTagEdit(cell) {
+  const name = cell.dataset.tagedit, cur = (ST.roster[name] || {}).tag || "";
+  const players = ((ST.discordMembers || {}).players || []).filter(p => p && p.username);
+  cell.innerHTML = `<input class="taginput" value="${esc(cur)}" spellcheck="false" placeholder="${esc(L("Discord username"))}"><div class="tagsugg"></div>`;
+  const inp = cell.querySelector("input"), box = cell.querySelector(".tagsugg");
+  tagEditing = inp;
+  let pick = -1, shown = [];
+  const close = () => { tagEditing = null; render(); };
+  const save = async v => {
+    tagEditing = null;
+    const r = await api().set_char_tag(name, v);
+    if (!r || r.ok === false) { toast((r && r.error) || "Error", true); render(); return; }
+    toast(v ? L("{0}: Discord account {1}", name, "@" + v) : L("{0}: no Discord account", name));
+    reload();
+  };
+  const draw = () => {
+    const q = inp.value.trim().toLowerCase().replace(/^@/, "");
+    shown = players.filter(p => !q || p.username.toLowerCase().includes(q) || String(p.name || "").toLowerCase().includes(q))
+      .sort((a, b) => (b.username.toLowerCase().startsWith(q) || String(b.name || "").toLowerCase().startsWith(q)) - (a.username.toLowerCase().startsWith(q) || String(a.name || "").toLowerCase().startsWith(q))
+        || String(a.name || a.username).localeCompare(String(b.name || b.username)))
+      .slice(0, 8);
+    pick = Math.min(pick, shown.length - 1);
+    box.innerHTML = shown.map((p, i) => `<div class="ts${i === pick ? " on" : ""}" data-u="${esc(p.username)}"><b>${esc(p.name || p.username)}</b><em>@${esc(p.username)}</em></div>`).join("");
+    box.style.display = shown.length ? "" : "none";
+  };
+  inp.addEventListener("input", () => { pick = -1; draw(); });
+  inp.addEventListener("keydown", e => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); pick = Math.max(-1, Math.min(shown.length - 1, pick + (e.key === "ArrowDown" ? 1 : -1))); draw(); }
+    else if (e.key === "Enter") { e.preventDefault(); save(pick >= 0 && shown[pick] ? shown[pick].username : inp.value.trim().toLowerCase().replace(/^@/, "")); }
+    else if (e.key === "Escape") { e.preventDefault(); close(); }
+  });
+  box.addEventListener("mousedown", e => { const s = e.target.closest("[data-u]"); if (s) { e.preventDefault(); save(s.dataset.u); } });
+  inp.addEventListener("blur", () => setTimeout(() => { if (tagEditing === inp) close(); }, 150));
+  inp.focus(); inp.select();
+  draw();
+}
 // nom Discord affiché d'un joueur (tag) : celui de sa dernière inscription Raid-Helper
 let tagNamesST = null, tagNamesMap = {};
 function tagNames() {
@@ -2006,7 +2173,11 @@ document.addEventListener("click", e => {
   if (!(e.target.closest && e.target.closest("[data-mnochar]"))) return;
   UI.mNoCharOpen = !UI.mNoCharOpen; saveUI(); renderMembers();
 });
+// (officier) pseudo Discord d'un perso modifié dans la liste : champ ouvert, la liste n'est pas redessinée
+let tagEditing = null;
 function renderMembers() {
+  if (tagEditing && document.body.contains(tagEditing)) return;
+  tagEditing = null;
   ATT = null;
   const trash = isOfficerUser() ? Object.entries(ST.charTrash || {}).sort((a, b) => b[1].t - a[1].t) : [];
   if (!trash.length) memberTrash = false;
@@ -2037,7 +2208,7 @@ function renderMembers() {
     html += `<div class="mrow${expanded === u.name ? " open" : ""}" data-detail="${esc(u.name)}" style="--c:${CLASS_COLOR[u.class] || "#9a9ea9"}">
       <span class="cn">${cls ? `<img src="icons/class_${cls}.jpg" alt="">` : ""}<b>${nameHtml(u.display)}</b></span>
       <span class="mn">${memberMainHtml(u)}</span>
-      <span class="dc${u.discord ? "" : " mute"}">${esc(u.discord || (u.tag ? "@" + u.tag : ""))}</span>
+      <span class="dc${u.discord ? "" : " mute"}${off && !u.notLinked ? " tagedit" : ""}"${off && !u.notLinked ? ` data-tagedit="${esc(u.name)}" data-help="Click: change the Discord account of this character (officers)."` : ""}>${esc(u.discord || (u.tag ? "@" + u.tag : ""))}</span>
       <span class="lv">${u.level || ""}</span>
       <span class="sp">${memberSpecsHtml(u)}</span>
       <span class="at">${(() => { const a = attendanceOf(u); return a.total ? `${a.n} <em>(${a.total})</em>` : '<span class="mute">-</span>'; })()}</span>
@@ -2076,9 +2247,9 @@ const hideTip = () => { $("#tip").hidden = true; };
 function unitTip(u) {
   let h = `<b style="color:${CLASS_COLOR[u.class] || "#fff"}">${esc(u.display)}</b>`;
   h += `<div class="p">${esc(((u.spec || "").replace(/\d+$/, "") + " " + L(CLASS_NAME[u.class] || "Unknown class")).trim())}</div>`;
-  h += u.tag ? `<div style="color:#8f99ff">@${esc(u.tag)}</div>` : `<div class="ko">${L("No Discord tag in guild note")}</div>`;
+  h += u.tag ? `<div style="color:#8f99ff">@${esc(u.tag)}</div>` : `<div class="ko">${L("No known Discord account")}</div>`;
   if (u.signed) h += `<div class="ok">Raid-Helper: ${L(STATUS_TEXT[u.status] || "Signed")} (${[...u.events].map(eventTitle).map(esc).join(", ")})</div>`;
-  if (u.unlinked && u.tag) h += `<div class="ko">${esc(L("No level {0}+ {1} with @{2} in the guild roster.", ST.minLevel, L(CLASS_NAME[u.class] || ""), u.tag))}</div><div class="p">${L("Lower Min lvl in game, or check the guild note ({0} roster).", ST.slash || "/gt")}</div>`;
+  if (u.unlinked && u.tag) h += `<div class="ko">${esc(L("No level {0}+ {1} with @{2} in the guild roster.", ST.minLevel, L(CLASS_NAME[u.class] || ""), u.tag))}</div><div class="p">${L("Lower Min lvl in game, or check the player gave their Discord account in game ({0} discord).", ST.slash || "/gt")}</div>`;
   else if (u.unlinked) h += `<div class="ko">${esc(L('Sign-up "{0}" not linked to a player. Right-click to link.', u.rhName))}</div>`;
   if (u.missing) h += `<div class="ko">${L("Not in the guild roster anymore")}</div>`;
   if (u.lock) h += `<div class="ko">${esc(L("Locked: already in {0} this lockout week.", compLabel(u.lock.comp)))}</div>`;
@@ -2272,7 +2443,7 @@ document.addEventListener("pointerup", e => {
   const el = document.elementFromPoint(e.clientX, e.clientY);
   const slot = el && el.closest("[data-slot]");
   if (slot) { const [cid, s] = slot.dataset.slot.split(":"); dropOnSlot(d.name, d.from, compById(cid), +s); }
-  else if (d.from && el && el.closest("#side")) removeFromComp(d.from.comp, d.from.slot);
+  else if (d.from && el && el.closest(".crow-list, #side")) removeFromComp(d.from.comp, d.from.slot);
   render();
 });
 
@@ -2295,7 +2466,7 @@ document.addEventListener("click", async e => {
     if (ce && !canEditComp(compById(ce.dataset.comp))) { if (!t.closest(".slot.empty")) denyEdit(); return; }
   }
   if ((t.closest("[data-addraid],[data-addev]") && !canAddComp())
-      || (t.closest("#list .row,#autofillBtn,#afBuffBtn,#clearBtn") && !weekComps().some(canEditComp))) { denyEdit(); return; }
+      || (t.closest(".crow-list .row,#autofillBtn,#afBuffBtn,#clearBtn") && !weekComps().some(canEditComp))) { denyEdit(); return; }
   if ((el = t.closest("[data-lock]"))) { goToLock(LOCKS[+el.dataset.lock]); return; }
   if ((el = t.closest(".ptab"))) { UI.page = el.dataset.page; render(); return; }
   if ((el = t.closest("[data-phase]"))) { setPhase(+el.dataset.phase); return; }
@@ -2310,20 +2481,36 @@ document.addEventListener("click", async e => {
   }
   if (t.closest("[data-phist]")) { pickHistory = true; showPicker(); return; }
   if (t.closest("#syncBtn")) { doSync(); return; }
-  if (t.closest("#settingsBtn")) { toggleSettings(); return; }
   if ((el = t.closest("[data-pick]"))) { pickMonth(+el.dataset.pick); return; }
   // calendrier
   // mode absence : un clic sur un jour (ou un event du jour) le sélectionne / désélectionne
+  // mode absence : en-tête d'une colonne = ce jour de la semaine absent par défaut (tous ses jours à venir, même ceux
+  // retirés avant) ; à nouveau = plus par défaut (ses jours à venir retirés)
+  if (absMode && (el = t.closest("[data-absdow]"))) {
+    const wd = +el.dataset.absdow, on = !absWd.has(wd), today = ymd(now());
+    if (on) absWd.add(wd); else absWd.delete(wd);
+    const max = calMax(), end = new Date(Math.floor(max / 100), max % 100 + 1, 0, 12);
+    for (let d = new Date(); d <= end; d.setDate(d.getDate() + 1)) {
+      const k = d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+      if ((d.getDay() + 6) % 7 !== wd || k < today) continue;
+      if (on) absSel.add(String(k)); else absSel.delete(String(k));
+    }
+    render(); return;
+  }
   if (absMode && (el = t.closest("[data-day]"))) {
     const k = String(ymd(+el.dataset.day));
     if (absSel.has(k)) absSel.delete(k); else absSel.add(k);
     render(); return;
   }
   if (t.closest("#navAbsence")) {
-    if (!absMode) { absMode = true; absSel = new Set(absences()); render(); }
+    if (!absMode) { absMode = true; absSel = new Set(absences()); absWd = new Set(ST.absWeekdays || []); render(); }
     else {
       absMode = false;
-      api().save_absences([...absSel]).then(list => { ST.absences = list; render(); toast(L("{0} absence day(s) saved.", list.length)); });
+      // dernier jour du calendrier : les colonnes absentes par défaut sont prolongées au-delà par l'exe
+      const max = calMax(), end = new Date(Math.floor(max / 100), max % 100 + 1, 0, 12);
+      const until = end.getFullYear() * 10000 + (end.getMonth() + 1) * 100 + end.getDate();
+      ST.absWeekdays = [...absWd].sort();
+      api().save_absences([...absSel], ST.absWeekdays, until).then(list => { ST.absences = list; render(); toast(L("{0} absence day(s) saved.", list.length)); });
     }
     return;
   }
@@ -2381,6 +2568,7 @@ document.addEventListener("click", async e => {
     if (u) memberSpecMenu(el, u, el.dataset.slot);
     return;
   }
+  if ((el = t.closest("[data-tagedit]"))) { if (!t.closest("input")) openTagEdit(el); return; }
   if ((el = t.closest("[data-detail]"))) { expanded = expanded === el.dataset.detail ? null : el.dataset.detail; render(); return; }
   // tuile « + »
   if ((el = t.closest("[data-addraid]"))) { addState = { raid: el.dataset.addraid }; render(); return; }
@@ -2448,11 +2636,10 @@ document.addEventListener("click", async e => {
     UI.selected = null; render(); return;
   }
   // liste
-  if ((el = t.closest(".stab"))) { UI.tab = el.dataset.tab; render(); $("#list").scrollTop = 0; return; }
-  if ((el = t.closest(".row"))) {
-    const u = $("#list")._visible[+el.dataset.row];
-    if (!autoPlace(u)) toast(L(selected() ? "This comp is full or already has one of this player's characters."
-      : u.signed ? "No comp with a free slot for an event this player signed up for." : "No free slot: add a comp with +."), true);
+  if ((el = t.closest(".row[data-row]"))) {
+    const u = LISTU[+el.dataset.row], row = ROWS[+(el.closest("[data-crow]") || {}).dataset?.crow];
+    if (!u || !row) return;
+    if (!autoPlaceIn(u, row.comps)) toast(L("No free slot in the comps of this row for this player."), true);
     render(); return;
   }
   if ((el = t.closest("#afBuffBtn"))) { autofill(true); render(); return; }
@@ -2479,8 +2666,8 @@ document.addEventListener("contextmenu", e => {
     else { delete comp.ph[s]; commit(); }
     hideTip(); render(); return;
   }
-  const row = e.target.closest(".row");
-  const u = row ? $("#list")._visible[+row.dataset.row] : null;
+  const row = e.target.closest(".row[data-row]");
+  const u = row ? LISTU[+row.dataset.row] : null;
   if (!u) return;
   const at = { x: e.clientX, y: e.clientY };
   if (u.signed) openMenu(at, [{ text: L(u.unlinked ? "Link to a Discord tag…" : "Change Discord link…"), fn: () => openLink(u) }]);
@@ -2512,9 +2699,9 @@ document.addEventListener("mouseover", e => {
   if (sp) return showTip(spellTip(sp.dataset.spell, sp), sp);
   const pf = e.target.closest("[data-prof]");
   if (pf) return showTip(`<b>${esc(pf.dataset.prof)}</b><div class="p">${esc(pf.dataset.lvl)}</div>`, pf);
-  const r = e.target.closest(".row");
+  const r = e.target.closest(".row[data-row]");
   if (r) {
-    const u = $("#list")._visible[+r.dataset.row];
+    const u = LISTU[+r.dataset.row];
     return showTip(unitTip(u) + `<div class="p">${L(u.signed ? "Click: place (selected comp, or first comp of an event signed) · Drag: place · Right-click: link"
       : "Click: place (selected comp, or first comp of an event signed) · Drag: place · Right-click: spec")}</div>`, r);
   }
@@ -2527,34 +2714,112 @@ document.addEventListener("mouseover", e => {
 });
 
 // ------------------------------------------------------------------ Discord : publication
-let postComp = null;
+let postComp = null, postRowComps = null, postGenText = "";
+// message proposé : raid, event, mentions de la compo (ou de toutes les compos de la rangée, sans doublon)
+function postRowMentions(all) {
+  const list = all && postRowComps ? postRowComps : [postComp], seen = new Set(), text = [], uids = [];
+  for (const c of list) {
+    const m = mentions(c);
+    m.text.split(" ").filter(Boolean).forEach(t => { if (!seen.has(t)) { seen.add(t); text.push(t); } });
+    m.uids.forEach(u => { if (!uids.includes(u)) uids.push(u); });
+  }
+  return { text: text.join(" "), uids };
+}
+function postMessage(all) {
+  const r = raidByKey(postComp.raid), ev = eventById(postComp.event);
+  return `**${r ? r.name : ""}** · ${ev ? eventLabel(ev) : ""}\n${postRowMentions(all).text}`;
+}
+// case « toutes les compos de la rangée » : message proposé mis à jour s'il n'a pas été modifié à la main
+document.addEventListener("change", e => {
+  if (e.target.id !== "postRow" || !postComp) return;
+  if ($("#postText").value === postGenText) $("#postText").value = postGenText = postMessage(e.target.checked);
+});
 const inGuildPost = () => !!(ST.cloud && ST.cloud.logged && ST.cloud.guild);
 function openPost(id) {
   // salons du serveur Discord de la guilde (relevés à la synchro, publiés par le bot du serveur)
   const chans = inGuildPost() ? Object.entries(ST.rhChannels || {}).sort((a, b) => String(a[1]).localeCompare(String(b[1]))) : [];
   if (!chans.length) { toast(L(inGuildPost() ? "No Discord channel read yet: Sync first." : "Log in with Discord and choose your guild server to post on Discord."), true); return; }
   postComp = compById(id);
-  const r = raidByKey(postComp.raid), ev = eventById(postComp.event);
+  // rangée de plusieurs compos (même raid Main, même jour) : une seule image de toutes, côte à côte (case à cocher)
+  const row = ROWS.find(x => x.comps.includes(postComp));
+  postRowComps = row && row.comps.length > 1 ? row.comps : null;
+  $("#postRowL").hidden = !postRowComps;
+  // plusieurs compos sur la rangée : image et mentions de toutes par défaut
+  $("#postRow").checked = !!postRowComps;
   const opts = chans.map(([cid, n]) => `<option value="c:${cid}">#${esc(String(n).replace(/^#/, ""))}</option>`).join("");
   $("#postHook").innerHTML = opts;
   // dernier salon choisi
   if (UI.postTarget && [...$("#postHook").options].some(o => o.value === UI.postTarget)) $("#postHook").value = UI.postTarget;
-  $("#postText").value = `**${r ? r.name : ""}** · ${ev ? eventLabel(ev) : ""}\n${mentions(postComp).text}`;
+  $("#postText").value = postGenText = postMessage(!!postRowComps);
+  $("#postAlpha").value = UI.postAlpha ?? 100;
+  $("#postAlphaV").textContent = $("#postAlpha").value + "%";
   $("#postModal").hidden = false;
+  postShot();
 }
+// image du post seulement (pas l'appli) : fond transparent entre les compos, opacité du fond des compos (réglage de la
+// fenêtre), titre = date de l'event (« Sun 13/12 - 21:00 », plus de 2e ligne de date), cadre rouge / vert des icônes
+// de buffs en bordure (html2canvas ne dessine pas les outline)
+function postClone(doc) {
+  const k = ($("#postAlpha") ? +$("#postAlpha").value : 100) / 100;
+  const ca = +(getComputedStyle(document.documentElement).getPropertyValue("--comp-alpha") || 0.3);
+  doc.documentElement.style.setProperty("--comp-alpha", ca * k);
+  doc.querySelectorAll(".comp").forEach(c => { c.style.background = `rgba(var(--bg-rgb), ${k})`; });
+  doc.querySelectorAll(".comp").forEach(c => {
+    const d = c.querySelector(".evdate"), t = c.querySelector(".evtitle b"), tri = c.querySelector(".evtitle .tri");
+    if (d && t && d.textContent.trim()) { t.textContent = d.textContent; d.style.display = "none"; }
+    if (tri) tri.style.display = "none";
+  });
+  const win = doc.defaultView || window;
+  doc.querySelectorAll(".bf").forEach(b => {
+    const cs = win.getComputedStyle(b), w = parseFloat(cs.outlineWidth) || 1;
+    b.style.boxSizing = "border-box";
+    b.style.border = `${w}px solid ${cs.outlineColor}`;
+    b.style.outline = "none";
+  });
+}
+// image envoyée, montrée en aperçu dans la fenêtre : la compo, ou toutes celles de la rangée (case cochée) ; refaite à
+// chaque changement des cases (la dernière demande gagne)
+let postCanvas = null, postShotN = 0;
+async function postShot() {
+  const n = ++postShotN, box = $("#postPreview");
+  postCanvas = null;
+  if (!$("#postImage").checked || !postComp) { box.hidden = true; box.innerHTML = ""; return; }
+  box.hidden = false;
+  box.innerHTML = `<div class="help">${esc(L("Preparing the image…"))}</div>`;
+  const one = document.querySelector(`.comp[data-comp="${postComp.id}"]`);
+  if (!one) { box.innerHTML = ""; return; }
+  const el = postRowComps && $("#postRow").checked ? one.closest(".crow-comps") : one;
+  try {
+    const canvas = await html2canvas(el, { backgroundColor: null, scale: 2, logging: false, onclone: postClone, ignoreElements: x => x.classList && (x.classList.contains("ib") || x.classList.contains("csoc")) });
+    if (n !== postShotN) return;
+    postCanvas = canvas;
+    box.innerHTML = `<img src="${canvas.toDataURL("image/png")}" alt="">`;
+  } catch (err) { if (n === postShotN) box.innerHTML = `<div class="ko">${esc(String(err))}</div>`; }
+}
+document.addEventListener("change", e => { if ((e.target.id === "postRow" || e.target.id === "postImage") && postComp && !$("#postModal").hidden) postShot(); });
+// opacité du fond des compos (image du post) : aperçu refait après le réglage
+let postAlphaT = 0;
+document.addEventListener("input", e => {
+  if (e.target.id !== "postAlpha") return;
+  $("#postAlphaV").textContent = e.target.value + "%";
+  UI.postAlpha = +e.target.value; saveUI();
+  postCanvas = null;
+  clearTimeout(postAlphaT);
+  postAlphaT = setTimeout(() => { if (postComp && !$("#postModal").hidden) postShot(); }, 250);
+});
 $("#postSend").addEventListener("click", async () => {
   const btn = $("#postSend");
   btn.disabled = true; btn.textContent = L("Posting…");
   try {
     let image = null;
     if ($("#postImage").checked) {
-      const el = document.querySelector(`.comp[data-comp="${postComp.id}"]`);
-      const canvas = await html2canvas(el, { backgroundColor: "#1e1f24", scale: 2, logging: false, ignoreElements: x => x.classList && (x.classList.contains("ib") || x.classList.contains("csoc")) });
-      image = canvas.toDataURL("image/png");
+      // l'image de l'aperçu (attendue si elle se prépare encore)
+      if (!postCanvas) await postShot();
+      if (postCanvas) image = postCanvas.toDataURL("image/png");
     }
     const target = $("#postHook").value;
     UI.postTarget = target; saveUI();
-    const res = await api().post_discord(-1, $("#postText").value, mentions(postComp).uids, image, target.slice(2), postComp.id);
+    const res = await api().post_discord(-1, $("#postText").value, postRowMentions(postRowComps && $("#postRow").checked).uids, image, target.slice(2), postComp.id);
     if (res.ok) { $("#postModal").hidden = true; toast(L("Posted to Discord.")); } else toast(res.error, true);
   } catch (err) { toast(String(err), true); }
   btn.disabled = false; btn.textContent = L("Post");
@@ -2564,7 +2829,7 @@ $("#postSend").addEventListener("click", async () => {
 let linkUid = null;
 function openLink(u) {
   linkUid = u.uid;
-  $("#linkInfo").textContent = L('Raid-Helper sign-up "{0}" ({1}). Type the Discord tag this player wrote in the guild notes.', u.rhName, L(CLASS_NAME[u.class] || "?"));
+  $("#linkInfo").textContent = L('Raid-Helper sign-up "{0}" ({1}). Type the unique Discord username of this player.', u.rhName, L(CLASS_NAME[u.class] || "?"));
   const tags = [...new Set(Object.values(ST.roster).map(r => r && r.tag).filter(Boolean))].sort();
   $("#tagList").innerHTML = tags.map(t => `<option value="${esc(t)}">`).join("");
   $("#linkTag").value = ST.links[u.uid] || u.tag || "";
@@ -2651,7 +2916,35 @@ async function reload() {
   if (!$("#settingsWin").hidden) fillSettings();
 }
 
+// déplacement de la fenêtre par la barre du haut : suivi par l'exe (win_drag, position réelle du curseur) à la place de
+// celui de pywebview, faux quand l'échelle n'est pas 1 (coordonnées de la page zoomées)
+window.addEventListener("mousedown", e => {
+  const a = window.pywebview && window.pywebview.api;
+  if (window.GT_WEB || e.button !== 0 || !(a && a.win_drag) || !(e.target.closest && e.target.closest(".pywebview-drag-region"))) return;
+  e.stopPropagation();                               // ni le glisser de pywebview
+  if (e.target.closest("button, a, input, select, textarea, .ptab")) return;
+  a.win_drag();
+}, true);
+// échelle de l'appli : Ctrl + molette (comme la fenêtre de l'addon en jeu) = page ET fenêtre agrandies ensemble
+// (exe : win_zoom, zoom de WebView2 + taille de la fenêtre) ; 0,8 à 1,6 par pas de 0,05
+let appScale = 1, scaleBusy = false, scaleWant = null;
+function sendScale() {
+  const a = window.pywebview && window.pywebview.api;
+  if (scaleBusy || scaleWant === null || !(a && a.win_zoom)) return;
+  const want = scaleWant; scaleWant = null; scaleBusy = true;
+  a.win_zoom(want).then(s => { appScale = +s || want; }).finally(() => { scaleBusy = false; sendScale(); });
+}
+document.addEventListener("wheel", e => {
+  if (!e.ctrlKey || !window.pywebview || window.GT_WEB) return;     // version web : zoom du navigateur
+  e.preventDefault(); e.stopPropagation();          // ni le zoom de la page seule, ni les molettes des onglets
+  const base = scaleWant ?? appScale;
+  scaleWant = Math.round(Math.max(0.8, Math.min(1.6, base + (e.deltaY < 0 ? 0.05 : -0.05))) * 100) / 100;
+  if (scaleWant === appScale) { scaleWant = null; return; }
+  sendScale();
+}, { passive: false, capture: true });
 window.addEventListener("pywebviewready", async () => {
+  // échelle enregistrée, remise à l'ouverture de la fenêtre
+  { const a = window.pywebview && window.pywebview.api; if (a && a.win_zoom && !window.GT_WEB) a.win_zoom(null).then(s => { appScale = +s || 1; }).catch(() => {}); }
   await reload();
   if (now() - (ST.lastSync || 0) > 120 && ST.config.apiKey) doSync();
   setInterval(async () => { if (!dragging && await api().poll()) reload(); }, 3000);
@@ -2680,11 +2973,11 @@ window.addEventListener("pywebviewready", async () => {
 document.addEventListener("keydown", e => {
   if (e.key !== "Escape" || e.defaultPrevented) return;
   if (!$("#namePick").hidden) { $("#namePick").hidden = true; return; }
+  if (!$("#helpPop").hidden) { showHelp(false); return; }
   if (!$("#menu").hidden) { closeMenu(); return; }
   const modals = [...document.querySelectorAll(".modal")].filter(m => !m.hidden);
   if (modals.length) { modals.forEach(m => { m.hidden = true; }); return; }
   if (UI.page === "assigns" && assignEscape()) return;
-  if (!$("#settingsWin").hidden) { toggleSettings(false); return; }
   if (!$("#tabLookWin").hidden) { toggleTabLook(false); return; }
   addState = null; absMode = false;
   if (ST) render();

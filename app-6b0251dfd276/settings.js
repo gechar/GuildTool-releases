@@ -1,5 +1,5 @@
 "use strict";
-// Fenêtre Settings flottante : déplaçable par sa barre, redimensionnable par son coin, toujours au premier plan.
+// Onglet Settings (ancienne fenêtre flottante) : sous-onglets dans la sous-barre (comme Loots).
 // Pas de bouton Save : chaque changement est enregistré tout de suite et empilé pour « Undo » (annulation à rebours).
 
 // ------------------------------------------------------------------ annulation
@@ -37,43 +37,88 @@ document.addEventListener("keydown", e => {
   if (k === "z" || k === "y") { e.preventDefault(); settingsUndo(k === "y"); }
 });
 
-// ------------------------------------------------------------------ ouverture, déplacement, taille
+// ------------------------------------------------------------------ aide (« ? ») : à quoi sert la page
+// une aide par onglet et par sous-onglet (Loots, Settings) ; texte des officiers (ST.helpTexts) sinon celui-ci ;
+// montrée d'office la première fois qu'on arrive sur la page (UI.helpSeen)
+const HELP_DEFAULT = {
+  "calendar": "The raid calendar of the guild, filled from Raid-Helper. Click an event to see its sign-ups and its comp; past events show their logs. Use Absence to mark the days you will be away (the officers see it when they build the comps).",
+  "comps": "The raid comps of the lockout week. Drag the sign-ups from the list on the right into the groups, or let Autofill do it (raid buffs first). The icons above each comp are the missing raid buffs and debuffs. The eye shows the comp to everyone, the arrow posts it on Discord.",
+  "assigns": "The assignments of a comp, boss by boss: who tanks, heals, interrupts or goes where on the map. Recap sums up the jobs of each player. Click the title to choose another comp.",
+  "logs": "The reports of the guild on Warcraft Logs, phase by phase. Click a report to open it in your browser.",
+  "members": "Every character of the guild: main, Discord name, specs, attendance, professions and role. Click a line to see the character's gear, talents and attendance. Drag the sort chips at the top to change the order.",
+  "loots:boss": "The loot tables of each raid, boss by boss, with who received each item. The star adds an item to the wishlist of one of your characters.",
+  "loots:wish": "The wishlist of your characters: the items you want, and for which spec (BiS, Up, Off Spec…). The officers use it to distribute the loot. Obtained items move to the archives at the next phase.",
+  "loots:bis": "The best in slot list of each spec: stat weights, the best item of each slot and the talents. Click a slot to choose another item.",
+  "loots:role": "Compare the loot received by the players of a role, lockout by lockout, to keep the distribution fair.",
+  "loots:all": "Every item attributed during the raids (/tlc in game), with the player and the roll. The officers can fix an attribution or add one by hand with +.",
+  "craft": "All the recipes of the game and who can craft them in the guild. The four searches add up: item, profession, reagent, player. Hover a craft to see its tooltip.",
+  "settings:social": "Your Discord account, your characters and their Discord tag.",
+  "settings:appearance": "The look of the app (and of the addon): language, opacities and blur, colors and background. Each tab also has its own settings: palette on the right of its bar.",
+  "settings:phases": "(Officers) The phases of the guild and their raids: pictures, bar of the Loots tab, bosses with their icon and banner. Click a raid to edit its bosses, click a picture to change or crop it.",
+  "settings:admin": "(Officers and admins) The settings of the guild: displayed name, addon command, officers, Loots views hidden from the members, Raid-Helper events and keys.",
+};
+const helpKey = () => UI.page === "loots" ? "loots:" + (UI.lootTab || "all") : UI.page === "settings" ? "settings:" + (UI.setTab || "appearance") : UI.page;
+const helpTitle = k => { const [p, s] = k.split(":");
+  const sub = s && ((LOOT_VIEWS.find(x => x[0] === s) || [])[1] || { social: "Social", appearance: "Appearance", phases: "Phases & Raids", admin: "Admin" }[s]);
+  return L(PAGE_NAME[p] || p) + (sub ? " · " + L(sub) : ""); };
+let helpFor = null;
+function showHelp(show) {
+  const pop = $("#helpPop");
+  if (!show) { pop.hidden = true; helpFor = null; return; }
+  const k = helpKey(), own = (ST.helpTexts || {})[k];
+  helpFor = k;
+  $("#helpTitle").textContent = helpTitle(k);
+  $("#helpBody").textContent = own || L(HELP_DEFAULT[k] || "No help for this page yet.");
+  $("#helpBody").hidden = false;
+  $("#helpEdit").hidden = true;
+  $("#helpFoot").hidden = !isOfficerUser();
+  pop.hidden = false;
+  UI.helpSeen = { ...(UI.helpSeen || {}), [k]: 1 };
+  saveUI();
+}
+// appelé par render() : page changée -> aide de la nouvelle page si elle est ouverte, ou première visite
+function syncHelp() {
+  const k = helpKey();
+  if (!$("#helpEdit").hidden && helpFor === k) return;
+  if ($("#helpPop").hidden ? !(UI.helpSeen || {})[k] : helpFor !== k) showHelp(true);
+}
+$("#tabHelpBtn").addEventListener("click", () => showHelp($("#helpPop").hidden || helpFor !== helpKey()));
+$("#helpClose").addEventListener("click", () => showHelp(false));
+$("#helpEditBtn").addEventListener("click", () => {
+  const k = helpFor;
+  $("#helpText").value = (ST.helpTexts || {})[k] || L(HELP_DEFAULT[k] || "");
+  $("#helpBody").hidden = true; $("#helpFoot").hidden = true; $("#helpEdit").hidden = false;
+  $("#helpText").focus();
+});
+$("#helpCancel").addEventListener("click", () => showHelp(true));
+async function saveHelp(text) {
+  const r = await api().set_help_text(helpFor, text);
+  if (!r || r.ok === false) { toast((r && r.error) || "Error", true); return; }
+  ST.helpTexts = r.help;
+  showHelp(true);
+  toast(L("Saved for the whole guild."));
+}
+$("#helpSave").addEventListener("click", () => saveHelp($("#helpText").value));
+$("#helpReset").addEventListener("click", () => saveHelp(""));
+
+// ------------------------------------------------------------------ ouverture : onglet Settings
+// show = true : va sur l'onglet ; false : revient à l'onglet d'avant ; rien : bascule
 function toggleSettings(show) {
-  const w = $("#settingsWin");
-  show = show ?? w.hidden;
-  if (show) {
-    const app = $("#app").getBoundingClientRect();
-    const s = UI.setWin || { w: Math.round(app.width / 4), h: Math.round(app.height / 2), x: Math.round(app.width * 0.73), y: 56 };
-    placeSettings(s);
-    fillSettings();
-  }
-  w.hidden = !show;
+  show = show ?? UI.page !== "settings";
+  if (show && UI.page !== "settings") { UI.setFrom = UI.page; UI.page = "settings"; }
+  else if (!show && UI.page === "settings") UI.page = UI.setFrom && UI.setFrom !== "settings" ? UI.setFrom : "calendar";
+  else return;
+  render();
   hideTip();
 }
-function placeSettings(s) {
-  const W = innerWidth, H = innerHeight;
-  s.w = Math.max(280, Math.min(s.w, W - 8));
-  s.h = Math.max(240, Math.min(s.h, H - 8));
-  s.x = Math.max(0, Math.min(s.x, W - s.w));
-  s.y = Math.max(0, Math.min(s.y, H - s.h));
-  Object.assign($("#settingsWin").style, { left: s.x + "px", top: s.y + "px", width: s.w + "px", height: s.h + "px" });
-  UI.setWin = s;
+// appelé par render() : la page Settings est remplie quand elle devient visible
+function syncSettingsPage() {
+  const on = UI.page === "settings", w = $("#settingsWin");
+  $("#setTabs").hidden = !on;
+  $("#setUndoBar").hidden = !on;
+  if (on && w.hidden) { w.hidden = false; fillSettings(); }
+  else if (!on) w.hidden = true;
 }
-function dragFrom(e, onMove) {
-  e.preventDefault();
-  const sx = e.clientX, sy = e.clientY, start = { ...UI.setWin };
-  const move = ev => onMove(start, ev.clientX - sx, ev.clientY - sy);
-  const up = () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", up); saveUI(); };
-  document.addEventListener("pointermove", move);
-  document.addEventListener("pointerup", up);
-}
-$("#setBar").addEventListener("pointerdown", e => {
-  if (e.target.closest("button")) return;
-  dragFrom(e, (s, dx, dy) => placeSettings({ ...s, x: s.x + dx, y: s.y + dy }));
-});
-$("#setGrip").addEventListener("pointerdown", e => dragFrom(e, (s, dx, dy) => placeSettings({ ...s, w: s.w + dx, h: s.h + dy })));
-$("#setClose").addEventListener("click", () => toggleSettings(false));
-window.addEventListener("resize", () => { if (!$("#settingsWin").hidden) placeSettings(UI.setWin); });
 
 // ------------------------------------------------------------------ contenu
 function fillSettings() {
@@ -103,6 +148,8 @@ function fillSettings() {
   if (!$("#fadeEd").hidden) renderFadeEd();
   updateUndo();
   if (!$("#tabLookWin").hidden) renderTabLook();
+  gateSetTabs();
+  if (!setTabAllowed(UI.setTab)) showSetTab("social");
 }
 
 // ---------- onglets : Appearance, Phases & Raids, Social (social.js), Admin
@@ -111,12 +158,27 @@ function phaseEdHome() {
   const page = document.querySelector('[data-stabpage="phases"]'), ed = $("#phaseEd");
   if (ed && page && ed.parentElement !== page) page.appendChild(ed);
 }
+// Phases & Raids et Admin : officiers / admins seulement (sinon grisés, non cliquables)
+function setTabAllowed(tab) {
+  if (tab !== "phases" && tab !== "admin") return true;
+  return !!(ST && (ST.isAdmin || (ST.cloud && ST.cloud.member && ST.cloud.member.officer)));
+}
+function gateSetTabs() {
+  document.querySelectorAll("#setTabs [data-stab]").forEach(b => {
+    const ok = setTabAllowed(b.dataset.stab);
+    b.disabled = !ok;
+    if (ok) b.removeAttribute("data-help"); else b.dataset.help = L("Officers and admins only.");
+  });
+}
 function showSetTab(tab) {
+  gateSetTabs();
+  if (!setTabAllowed(tab)) tab = "social";
   UI.setTab = tab;
   if (tab === "phases") { phaseEdHome(); renderPhaseEditor(); }
   if (tab === "social") renderSocial();
   document.querySelectorAll("#setTabs [data-stab]").forEach(b => b.classList.toggle("on", b.dataset.stab === tab));
   document.querySelectorAll("#setBody [data-stabpage]").forEach(p => { p.hidden = p.dataset.stabpage !== tab; });
+  if (UI.page === "settings" && typeof syncHelp === "function") syncHelp();
 }
 $("#setTabs").addEventListener("click", e => {
   const b = e.target.closest("[data-stab]");
@@ -430,11 +492,14 @@ function setAppearance(values, label, noUndo) {
 
 // ---------- sliders compacts : « 30% » devant un petit curseur ; clic sur le nombre = saisie (Entrée valide, Échap annule)
 const SLIDER = { detAlpha: ["Char details opac/blur", 0.22], detBlur: ["Char details opac/blur", 0], membersAlpha: ["Members Background opac/blur", 0.55],
-                 membersBlur: ["Members Background opac/blur", 0.6], compAlpha: ["Comp images", 0.3], listGlass: ["List/Tab Blurred", 0], bgAlpha: ["Background opacity", 0.6],
+                 membersBlur: ["Members Background opac/blur", 0.6], compAlpha: ["Comp images", 0.3], listGlass: ["List/Tab Blurred", 0], bgAlpha: ["Background opac/blur", 0.6],
                  assignAlpha: ["Assigns image", 0.5], tabsAlpha: ["List/Tab opacity", 1], talentBg: ["Talent background", 0.35],
                  charImgA: ["Custom Background opac/blur", 0.5], charImgBlur: ["Custom Background opac/blur", 0],
-                 lootAlpha: ["List opac/blur", 0.85], lootBlur: ["List opac/blur", 0],
-                 buffInt: ["Buff frame color", 1], buffIconInt: ["Buff icons color", 1] };
+                 lootAlpha: ["Frames opac/blur", 0.85], lootBlur: ["Frames opac/blur", 0],
+                 hdrAlpha: ["Header opac/blur", 1], hdrGlass: ["Header opac/blur", 0], bgBlur: ["Background opac/blur", 0],
+                 buffInt: ["Buff frame color", 1], buffIconInt: ["Buff icons color", 1],
+                 phRaidA: ["Raid Frames opac/blur", 0.8], phRaidB: ["Raid Frames opac/blur", 0],
+                 phBossA: ["Boss Frames opac/blur", 1], phBossB: ["Boss Frames opac/blur", 0] };
 // réglages en pixels (champ numérique) : clé -> [libellé, défaut, min, max]
 const PXSET = { buffSizeR: ["Raid buff icons size", 16, 10, 32], buffSizeG: ["Group buff icons size", 13, 8, 28], buffBorder: ["Buff frame thickness", 1, 1, 4] };
 // réglage d'un onglet : clé « t.<onglet>.<clé> » (appearance.tabs[onglet][clé]) ; sans valeur propre, le réglage général
@@ -442,7 +507,11 @@ const tabKey = k => { const m = /^t\.([a-z]+)\.(\w+)$/.exec(k || ""); return m ?
 const sliderMeta = k => SLIDER[(tabKey(k) || {}).key || k];
 function aGet(k) {
   const t = tabKey(k), a = ST.appearance || {};
-  if (t) { const v = ((a.tabs || {})[t.page] || {})[t.key]; return v ?? aGet(t.key); }
+  if (t) {
+    const v = ((a.tabs || {})[t.page] || {})[t.key];
+    if (v != null) return v;
+    return aGet(t.key);
+  }
   return a[k] ?? (SLIDER[k] ? SLIDER[k][1] : undefined);
 }
 // valeurs à enregistrer pour une clé (réglage d'un onglet : tout l'objet « tabs », copié)
@@ -524,16 +593,26 @@ $("#apLang").addEventListener("click", () => setAppearance({ lang: LANG === "fr"
 
 // ---------- apparence d'un onglet : engrenage de la barre indicateur -> fenêtre avec les réglages qui touchent cet
 // onglet ; ceux qui touchent tous les onglets (fond, barre d'onglets) y sont propres à l'onglet (appearance.tabs)
-const PAGE_NAME = { calendar: "Calendar", comps: "Compos", assigns: "Assigns", members: "Members", loots: "Loots", craft: "Craft" };
+const PAGE_NAME = { calendar: "Calendar", comps: "Compos", assigns: "Assigns", logs: "Logs", members: "Members", loots: "Loots", craft: "Craft", settings: "Settings" };
 let tlPage = null;
+// « Frames opac/blur » : cadres propres à chaque onglet
+const FRAMES_HELP = {
+  calendar: "Opacity and blur of the day frames.", comps: "Opacity and blur of the character list.",
+  assigns: "Opacity and blur of the raid group frames (Recap).", logs: "Opacity and blur of the frame of the logs list.",
+  members: "Opacity and blur of the character lines and of the header bar.", craft: "Opacity and blur of the profession bars and category buttons.",
+  loots: "Opacity and blur of the frames: lines (History), players (Compare), Bislist, your characters and the loot intent (Wishlist), bosses (Tables).",
+};
 function tabLookHtml(page) {
   const a = ST.appearance || {};
   const help = t => `data-help="${esc(L(t))}"`;
   const sl = (label, keys, h) => `<div class="srow${keys.length > 1 ? " two" : ""}" ${help(h)}><span class="sl">${L(label)}</span>${keys.map(k => `<span class="slider" data-key="${k}"></span>`).join("")}</div>`;
   const sw = (label, key, on, h) => `<div class="srow" ${help(h)}><span class="sl">${L(label)}</span><button class="switch${on ? " on" : ""}" data-tlsw="${key}"><i></i></button></div>`;
   const own = k => `t.${page}.${k}`;
-  let h = sl("Background opacity", [own("bgAlpha")], "Opacity of the window background image in this tab only.")
-    + sl("List/Tab opac/blur", [own("tabsAlpha"), own("listGlass")], "Opacity and blur of the tab bar (and of the list of this tab) in this tab only.");
+  let h = sl("Background opac/blur", [own("bgAlpha"), own("bgBlur")], "Opacity and blur of the window background image in this tab only.")
+    + sl("Header opac/blur", [own("hdrAlpha"), own("hdrGlass")], page === "assigns"
+      ? "Opacity and blur of the top bar (tab names) and of the bar of the sub-tabs (Recap, bosses), in this tab only."
+      : "Opacity and blur of the top bar (tab names), in this tab only.")
+    + sl("Frames opac/blur", page === "loots" ? ["lootAlpha", "lootBlur"] : [own("tabsAlpha"), own("listGlass")], FRAMES_HELP[page] || "Opacity and blur of the frames of this tab.");
   if (page === "calendar") h += `<div class="srow" ${help("Alternate lockout weeks in the calendar (Wednesday to Tuesday).")}><span class="sl">${L("Lockouts")}</span>
       <input type="color" data-tlcol="lockA" value="${esc(a.lockA || "#0e0f12")}"><input type="color" data-tlcol="lockB" value="${esc(a.lockB || "#34363e")}"></div>`;
   const px = (key, h) => { const [label, def, lo, hi] = PXSET[key];
@@ -546,14 +625,19 @@ function tabLookHtml(page) {
   if (page === "assigns") h += sw("Assign's Thematic Background", "assignNoBg", !!a.assignNoBg, "In the Assigns tab, the window background becomes the image of the raid instead of the general background.")
     + `<div class="srow" ${help("Place the raid image behind the whole window (blue frame) and the zone that fades out.")}><span class="sl">${L("Assign background")}</span><button class="btn small" data-tlplace="1">${L("Placement")}</button></div>`;
   if (page === "members") {
-    h += sl("Members Background opac/blur", ["membersAlpha", "membersBlur"], "Members: opacity and blur of the background of the character list.")
+    const colRow = (label, keys, h2) => `<div class="srow" ${help(h2)}><span class="sl">${L(label)}</span>${keys.map(([k, d]) =>
+      `<input type="color" data-tlcol="${k}" value="${esc(a[k] || d)}">`).join("")}</div>`;
+    h += colRow("Line colors", [["memRowA", a.lockA || "#0e0f12"], ["memRowB", a.lockB || "#34363e"]], "Alternate colors of the character lines (by default the lockout colors of the calendar). Their opacity: Frames opac.")
+      + colRow("Header bar color", [["memHead", "#232429"]], "Color of the header bar of the list (Character, Main, Discord…). Its opacity: Frames opac.")
+      + sl("Members Background opac/blur", ["membersAlpha", "membersBlur"], "Opacity and blur of the background of the details of a character (its opened line).")
       + sl("Char details opac/blur", ["detAlpha", "detBlur"], "Members, character details: opacity and blur of the frames of the talents and of the attendance.")
       + sl("Talent background", ["talentBg"], "Opacity of the talent tree backgrounds (Members, character details).")
       + sw("Members custom background", "charImgOn", !a.charImgOff, "Show the background pictures chosen by the players for their characters (Members, character details).");
     if (!a.charImgOff) h += sl("Custom Background opac/blur", ["charImgA", "charImgBlur"], "Opacity and blur of the background picture of a character, and opacity of the background of the character details.");
   }
-  if (page === "loots") h += sl("List opac/blur", ["lootAlpha", "lootBlur"], "Opacity and blur of the item lines (History), of the raid and boss bars (Boss) and of the player frames (Player).")
-    + `<div class="sec">${L("Phases & Raids")}</div><div id="tlPhaseSlot"></div>`;
+  if (page === "settings") h += sl("Raid Frames opac/blur", ["phRaidA", "phRaidB"], "Phases & Raids: opacity and blur of the frame of each raid.")
+    + sl("Boss Frames opac/blur", ["phBossA", "phBossB"], "Phases & Raids: opacity and blur of the name frame of each boss.");
+  if (page === "loots") h += `<div class="sec">${L("Phases & Raids")}</div><div id="tlPhaseSlot"></div>`;
   return h;
 }
 function renderTabLook() {
@@ -625,7 +709,7 @@ $("#tlBody").addEventListener("change", e => {
   const k = c.dataset.tlcol, start = c._start ?? ST.appearance[k];
   c._start = undefined;
   ST.appearance[k] = start;
-  setAppearance({ [k]: c.value }, "Lockout colors");
+  setAppearance({ [k]: c.value }, { memRowA: "Line colors", memRowB: "Line colors", memHead: "Header bar color" }[k] || "Lockout colors");
 });
 // champs en pixels (Raid Comps) : Entrée / sortie du champ = enregistré, borné
 $("#tlBody").addEventListener("change", e => {
@@ -677,6 +761,7 @@ async function saveCfg(k, v, undoable) {
 let crop = null, cropDone = null;
 // fx : curseurs Opacity / Blurred (image d'une barre de raid, bannière d'un boss), valeurs de départ dans init (a, b)
 function openCrop(res, title, help, onSave, round, init, fx) {
+  $("#cropAlt").hidden = true;
   $("#cropFx").hidden = !fx;
   $("#cropA").value = Math.round(((init && init.a) ?? 1) * 100);
   $("#cropB").value = Math.round(((init && init.b) ?? 0) * 100);
@@ -802,23 +887,36 @@ function renderPhaseEditor() {
   if (ro) { $("#fadeEd").hidden = true; return; }
   if (edPhase === null || edPhase >= ST.phases.length) edPhase = Math.min(UI.phase, ST.phases.length - 1);
   const ph = ST.phases[edPhase];
-  const opts = ST.phases.map((p, i) => `<option value="${i}"${i === edPhase ? " selected" : ""}>${esc(p.name)}</option>`).join("");
   const rows = ph.raids.map((r, i) => {
-    const img = r.custom ? (ST.raidImages[r.key] || {}).bg : `img/bg_${r.key}.jpg`;
-    return `<div class="praid" data-ri="${i}"><span class="grip6" data-rgrip="${i}"></span>
-      <span class="pthumb"${img ? ` style="background-image:url('${img}')"` : ""}></span><span class="pn">${esc(r.name)}</span><span class="ps">${r.size}</span>
-      <button class="ibw${edBoss === r.key ? " on" : ""}" data-rboss="${i}" data-help="Bosses of this raid (Loots tab, Boss view): loots picked up on a known boss go to its list">${L("Bosses")} ${(r.bosses || []).length}</button>
-      ${img ? `<button class="ib" data-rbar="${i}" data-help="Crop the picture on the raid bar (Loots tab, Tables)">⛶</button>` : ""}
-      ${r.custom ? `<button class="ib" data-rimg="${i}" data-help="Change picture">▣</button>` : ""}<button class="ib" data-rdel="${i}" data-help="Remove from this phase">×</button></div>`
+    const img = raidBgUrl(r);
+    // clic sur la barre : liste des boss (édition) ; clic sur l'image : recadrage sur la barre du raid + changement
+    // d'image (raid ajouté) dans la même fenêtre
+    return `<div class="praid${edBoss === r.key ? " on" : ""}" data-ri="${i}" data-rboss="${i}" data-help="Bosses of this raid (Loots tab, Boss view): loots picked up on a known boss go to its list"><span class="grip6" data-rgrip="${i}"></span>
+      <span class="pthumb pick" data-rpic="${i}"${img ? ` style="background-image:url('${img}')"` : ""} data-help="Change the picture, or crop it on the raid bar (Loots tab, Tables)"><i class="pcam"><svg viewBox="0 0 24 24"><path d="M4 8h3.2l1.6-2.4h6.4L16.8 8H20v11H4z"/><circle cx="12" cy="13.3" r="3.4"/></svg></i></span>
+      <span class="pn"><b class="ps">${r.size}</b> - ${esc(r.name)}</span>
+      <span class="pboss">${L("{0} Boss", (r.bosses || []).length)}</span>
+      <button class="ib big" data-rdel="${i}" data-help="Remove from this phase">×</button></div>`
       + (edBoss === r.key ? bossEdHtml(r) : "");
   }).join("");
   // une phase vide (sans raid) peut être supprimée, s'il en reste au moins une
-  const del = !ph.raids.length && ST.phases.length > 1 ? '<button class="ib" id="edPhaseDel" data-help="Delete this empty phase">×</button>' : "";
-  $("#phaseEd").innerHTML = `<div class="phrow"><select id="edPhaseSel">${opts}</select><button class="ib" id="edPhaseAdd" data-help="Add a phase">+</button>${del}</div>
+  const del = !ph.raids.length && ST.phases.length > 1 ? '<button class="ib big" id="edPhaseDel" data-help="Delete this empty phase">×</button>' : "";
+  $("#phaseEd").innerHTML = `<div class="phrow"><div class="attph edphsel" id="edPhaseSel" data-help="Phase to edit · wheel: next / previous">${phaseBtns(edPhase, "data-edph", ST.phases.length - 1)}</div><button class="ib big" id="edPhaseAdd" data-help="Add a phase">+</button>${del}</div>
     <div class="praids" id="edRaids">${rows || `<div class="help">${L("No raid in this phase.")}</div>`}</div>
     <button class="btn small" id="edNewRaid">${L("New Raid")}</button>`;
   placeCrops($("#phaseEd"));
 }
+// sélecteur de phase : clic ou molette
+function setEdPhase(i) {
+  i = Math.max(0, Math.min(ST.phases.length - 1, i));
+  if (i === edPhase) return;
+  edPhase = i; edBoss = null;
+  renderPhaseEditor();
+}
+$("#phaseEd").addEventListener("wheel", e => {
+  if (!e.target.closest("#edPhaseSel")) return;
+  e.preventDefault();
+  setEdPhase(edPhase + (e.deltaY < 0 ? -1 : 1));
+}, { passive: false });
 $("#phaseEd").addEventListener("change", e => {
   if (e.target.id === "edPhaseSel") { edPhase = +e.target.value; renderPhaseEditor(); }
   // nom d'un boss changé
@@ -832,12 +930,11 @@ function bossEdHtml(r) {
   const rows = (r.bosses || []).map((b, j) => {
     const img = b.img && imgUrl(b.img);
     const ban = b.banner && imgUrl(b.banner);
-    return `<div class="bossrow"><span class="bthumb"${img ? ` style="background-image:url('${img}')"` : ""}></span>
-      <input data-bname="${j}" value="${esc(b.name)}" autocomplete="off"><button class="ib" data-bimg="${j}" data-help="Change picture">▣</button>
-      <span class="bnr"${ban ? ` data-cimg="${esc(ban)}" data-crop="${cropAttr(b.bcrop)}"` : ""} data-help="Banner of the boss button (Loots tab, Tables)"></span>
-      <button class="ib" data-bban="${j}" data-help="Choose the banner (Loots tab, Tables)">🖼</button>
-      ${ban ? `<button class="ib" data-bbcrop="${j}" data-help="Crop the banner again">⛶</button>` : ""}
-      <button class="ib" data-bup="${j}" data-help="Move up">↑</button><button class="ib" data-bdel="${j}" data-help="Remove this boss">×</button></div>`;
+    // icône ronde (clic : nouvelle image + cadrage) ; bannière (clic : recadrage, ou « Change picture… »)
+    return `<div class="bossrow"><span class="bthumb pick" data-bimg="${j}"${img ? ` style="background-image:url('${img}')"` : ""} data-help="Change the icon of the boss"><i class="pcam"><svg viewBox="0 0 24 24"><path d="M4 8h3.2l1.6-2.4h6.4L16.8 8H20v11H4z"/><circle cx="12" cy="13.3" r="3.4"/></svg></i></span>
+      <input class="bname" data-bname="${j}" value="${esc(b.name)}" autocomplete="off">
+      <span class="bnr pick" data-bbanner="${j}"${ban ? ` data-cimg="${esc(ban)}" data-crop="${cropAttr(b.bcrop)}"` : ""} data-help="Banner of the boss button (Loots tab, Tables): change it or crop it"><i class="pcam"><svg viewBox="0 0 24 24"><path d="M4 8h3.2l1.6-2.4h6.4L16.8 8H20v11H4z"/><circle cx="12" cy="13.3" r="3.4"/></svg></i></span>
+      <button class="ib big" data-bup="${j}" data-help="Move up">↑</button><button class="ib big" data-bdel="${j}" data-help="Remove this boss">×</button></div>`;
   }).join("");
   return `<div class="bossed">${rows}<div class="bossrow trash"><span class="bthumb"></span><span>${L("Trash")}</span><span class="help">${L("Epic soulbound loots without a known boss")}</span></div>
     <button class="btn small" id="bossAdd">${L("Add boss")}</button></div>`;
@@ -853,10 +950,17 @@ function editBosses(fn, label) {
   return savePhases(next, label);
 }
 // recadrage d'une image déjà là (url) au format demandé ; rect (fractions) ou null si annulé
-function cropOn(url, ratio, title, help, init) {
+// alt = { label, fn } : bouton de plus dans la fenêtre (ferme le recadrage puis appelle fn)
+function cropOn(url, ratio, title, help, init, alt) {
   return new Promise(resolve => {
     let done = false;
     openCrop({ url, ratio }, title, help, rect => { done = true; resolve(rect); return true; }, false, init, true);
+    if (alt) {
+      const b = $("#cropAlt");
+      b.textContent = L(alt.label);
+      b.hidden = false;
+      b.onclick = () => { $("#cropModal").hidden = true; setTimeout(alt.fn, 0); };
+    }
     const obs = new MutationObserver(() => { if ($("#cropModal").hidden) { obs.disconnect(); if (!done) resolve(null); } });
     obs.observe($("#cropModal"), { attributes: true, attributeFilter: ["hidden"] });
   });
@@ -890,6 +994,7 @@ async function pickBossImage(raidKey) {
 }
 $("#phaseEd").addEventListener("click", async e => {
   let el;
+  if ((el = e.target.closest("[data-edph]"))) return setEdPhase(+el.dataset.edph);
   if (e.target.closest("#edPhaseAdd")) {
     const next = phasesData();
     next.push({ name: "Phase " + (next.length + 1), raids: [] });
@@ -908,7 +1013,8 @@ $("#phaseEd").addEventListener("click", async e => {
     return;
   }
   if (e.target.closest("#edNewRaid")) return newRaid();
-  if ((el = e.target.closest("[data-rboss]"))) {
+  if ((el = e.target.closest("[data-rpic]"))) return editRaidPic(+el.dataset.rpic);
+  if ((el = e.target.closest("[data-rboss]")) && !e.target.closest("button, input, [data-rgrip]")) {
     const key = ST.phases[edPhase].raids[+el.dataset.rboss].key;
     edBoss = edBoss === key ? null : key;
     renderPhaseEditor();
@@ -928,6 +1034,15 @@ $("#phaseEd").addEventListener("click", async e => {
     if (img) await editBosses(list => { list[+el.dataset.bimg].img = img; }, "Boss picture");
     return;
   }
+  if ((el = e.target.closest("[data-bbanner]"))) {
+    const j = +el.dataset.bbanner, r = ST.phases[edPhase].raids.find(x => x.key === edBoss), b = r && (r.bosses || [])[j];
+    const change = async () => { const v = await pickBossBanner(edBoss); if (v) await editBosses(list => { Object.assign(list[j], v); }, "Boss banner"); };
+    const url = b && b.banner && (IMG[b.banner] || await api().assign_image(b.banner));
+    if (!url) return change();
+    const rect = await cropOn(url, BOSS_BTN_SHUT_W / BOSS_BTN_H, "Boss banner", BANNER_HELP, b.bcrop, { label: "Change picture…", fn: change });
+    if (rect) await editBosses(list => { list[j].bcrop = rect; }, "Boss banner");
+    return;
+  }
   if ((el = e.target.closest("[data-bban]"))) {
     const v = await pickBossBanner(edBoss);
     if (v) await editBosses(list => { Object.assign(list[+el.dataset.bban], v); }, "Boss banner");
@@ -943,7 +1058,8 @@ $("#phaseEd").addEventListener("click", async e => {
   if ((el = e.target.closest("[data-rbar]"))) {
     const i = +el.dataset.rbar, r = ST.phases[edPhase].raids[i], url = raidBgUrl(r);
     // format de la barre d'un raid replié (4 fois la hauteur d'une barre dépliée) ; déplié : bande du milieu de ce cadrage
-    const bar = document.querySelector(".lraidb"), ratio = bar && bar.clientWidth ? bar.clientWidth / RAID_BAR_H : RAID_BAR_RATIO;
+    // barre repliée : 85 % de la largeur de la page Loots, 136 px de haut (raidBarRatio)
+    const ratio = raidBarRatio();
     const rect = url && await cropOn(url, ratio, "Raid bar", "Part of the raid picture shown on its bar (Loots tab, Tables).", r.bar);
     if (rect) { const next = phasesData(); next[edPhase].raids[i].bar = rect; await savePhases(next, "Raid bar"); }
     return;
@@ -970,6 +1086,25 @@ $("#phaseEd").addEventListener("click", async e => {
     }
   }
 });
+// image d'un raid (clic sur sa vignette) : recadrage sur sa barre (Loots > Tables) ; tout raid : « Change picture… »
+// dans la même fenêtre (nouvelle image, cadrée au format des compos, puis retour au recadrage de la barre)
+async function editRaidPic(i) {
+  const r = ST.phases[edPhase].raids[i];
+  if (!r) return;
+  const change = async () => {
+    const pic = await raidPicture(r.key, r.size, r.name);
+    if (!pic) return;
+    const next = phasesData();
+    Object.assign(next[edPhase].raids[i], picFields(pic));
+    await savePhases(next, "Raid picture");
+    editRaidPic(i);
+  };
+  const url = raidBgUrl(r);
+  if (!url) { await change(); return; }
+  const rect = await cropOn(url, raidBarRatio(), "Raid picture", "Part of the raid picture shown on its bar (Loots tab, Tables).", r.bar,
+    { label: "Change picture…", fn: change });
+  if (rect) { const next = phasesData(); next[edPhase].raids[i].bar = rect; await savePhases(next, "Raid bar"); }
+}
 const picFields = r => ({ img: true, tex: r.tex, full: true, fullAspect: r.fullAspect });
 // Image d'un raid : l'image entière est gardée (fond d'Assigns) ; une copie recadrée au format du cadre de compo
 // (10, 20 ou 40) sert aux compos ; texture de l'addon « Phase1_MountHyjal » → resolve(résultat) ou null

@@ -240,6 +240,11 @@ function renderLoots() {
     const inp = $("#lootToIn");
     if (inp) { inp.focus(); fillLootTo(inp); }
   }
+  // déroulant des objets de la ligne ajoutée : gardé ouvert d'un rendu à l'autre (noms chargés de Wowhead)
+  if (lootNew && !lootNew.id && lootNew.listOpen) {
+    const inp = $("#lnItem");
+    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); fillLnItem(); }
+  }
 }
 
 // Ligne ajoutée à la main : objet (nom, n° ou lien Wowhead), perso (liste filtrée), réaction, date et heure
@@ -269,18 +274,11 @@ function lootKnownItems() {
   for (const [raid, bosses] of Object.entries(ST.bossLoot || {})) for (const items of Object.values(bosses || {})) for (const id of Object.keys(items || {})) if (!m.has(id)) m.set(id, itemInfo(id).name);
   return m;
 }
+// History, ajout à la main : même déroulant en arbre raid > boss > objets que la Wishlist (fillItemTree)
 function fillLnItem() {
-  const inp = $("#lnItem"), q = inp.value.trim(), list = $("#lnItemList");
-  const idm = q.match(/item[=:](\d+)/i) || q.match(/^(\d+)$/);
-  let html = "";
-  if (idm) html = `<button data-lnitem="${idm[1]}">${L("Item #{0}", idm[1])}</button>`;
-  else if (q.length >= 2) {
-    const ql = q.toLowerCase(), out = [];
-    for (const [id, name] of lootKnownItems()) if (name && String(name).toLowerCase().includes(ql)) out.push([id, name]);
-    html = out.slice(0, 30).map(([id, name]) => `<button data-lnitem="${id}" style="color:${QUALITY_COLOR[itemInfo(id).q] || "#fff"}">${esc(name)}</button>`).join("");
-  }
-  list.innerHTML = html || `<div class="help">${L(q.length < 2 ? "Type at least 2 letters, an ID or a Wowhead link." : "No item found.")}</div>`;
-  list.hidden = false;
+  if (!lootNew) return;
+  lootNew.listOpen = true;
+  fillItemTree($("#lnItem"), $("#lnItemList"), "lnitem");
 }
 function fillLnTo() {
   const q = $("#lnTo").value.trim().toLowerCase(), list = $("#lnToList");
@@ -327,6 +325,7 @@ function lnSetT(t) {
 document.addEventListener("focusin", e => {
   if (e.target.id === "lnDate") { $("#lnCal").hidden = false; fillLnCal(); }
   if (e.target.id === "lnTo") fillLnTo();
+  if (e.target.id === "lnItem" && lootNew) fillLnItem();
 });
 document.addEventListener("input", e => {
   if (e.target.id === "lnItem") { lootNew.itemTxt = e.target.value; lootNew.id = null; fillLnItem(); }
@@ -468,10 +467,16 @@ function lootRunTip(list) {
 // bouton dans la marge, aussi haut que sa liste de loots, avec sa bannière (cadrage du bouton fermé, agrandi en hauteur
 // une fois déplié : placeCrop) ; clic droit sur un raid = tous ses boss dépliés / repliés
 // boutons des boss 33 % plus petits (127 x 29,4 : même format que 190 x 44, donc mêmes cadrages)
-const BOSS_BTN_W = 127, BOSS_BTN_H = 29.4, RAID_BAR_H = 136, RAID_BAR_RATIO = 8;
+const BOSS_BTN_W = 127, BOSS_BTN_H = 29.4, RAID_BAR_H = 136, RAID_BAR_RATIO = 4.7;
+// format d'une barre de raid repliée (moitié de la largeur de la page, 136 px de haut) : celui de l'outil de recadrage
+const raidBarRatio = () => { const p = document.querySelector("#page-loots .lbosses"); const w = (p && p.clientWidth) || (window.innerWidth - 24);
+  return w > 0 ? (w * 0.85) / RAID_BAR_H : RAID_BAR_RATIO; };
 // boss replié : bouton 50 % plus large (format du recadrage de la bannière) ; déplié : 127 de large
 const BOSS_BTN_SHUT_W = BOSS_BTN_W * 1.5;
 let lootRaidBosses = {};
+// (officiers) boss dont la ligne d'ajout est ouverte (« + » en bas à droite de son image) : « raid|boss »
+let lootAddKey = null;
+const bossKeyParts = k => { const i = k.indexOf("|"); return [k.slice(0, i), k.slice(i + 1)]; };
 function renderLootBoss() {
   const box = $("#page-loots"), list = lootFiltered(), data = bossLootData(list), recv = {};
   UI.lootOpen = UI.lootOpen || {};
@@ -487,7 +492,7 @@ function renderLootBoss() {
   let html = "";
   lootRaidBosses = {};
   // objets d'un boss : les plus reçus d'abord ; à droite les receveurs (Discord + date au-dessus)
-  const itemsHtml = items => {
+  const itemsHtml = (items, bkey) => {
     const rows = items.map(id => ({ id, it: itemInfo(id), rs: recv[id] || [] }))
       .sort((a, b) => b.rs.length - a.rs.length || String(a.it.name || "").localeCompare(String(b.it.name || "")));
     // ordre de loot (persos qui l'ont reçu) caché aux membres si un officier l'a choisi
@@ -500,9 +505,21 @@ function renderLootBoss() {
         return `<span class="lrc"><small>${disc ? esc(disc) + " · " : ""}${p2(d.getDate())}/${p2(d.getMonth() + 1)}</small><b style="color:${CLASS_COLOR[lootClass(r.to)] || "#fff"}">${cnt}${nameHtml(r.to || "?")}</b></span>`;
       }).join("");
       h += `<div class="lbitem">${wishStar(x.id)}<span class="lcic"${x.it.icon ? ` style="background-image:url('${ICON_URL(x.it.icon)}')"` : ""} data-item="${x.id}"></span>`
-        + `<span class="lbname" data-item="${x.id}" style="color:${QUALITY_COLOR[x.it.q] || "#fff"}">${esc(lootTrunc(x.it.name || "?", 25))}</span><span class="lrcs">${cells}</span></div>`;
+        + `<span class="lbname" data-item="${x.id}" style="color:${QUALITY_COLOR[x.it.q] || "#fff"}">${esc(lootTrunc(x.it.name || "?", 25))}</span>`
+        // (officiers) jamais looté : retirable de la table du boss
+        + (isOfficerUser() && !x.rs.length ? `<button class="lbdel" data-lbdel="${esc(bkey + "|" + x.id)}" data-help="${esc(L("Never looted: remove it from this boss"))}">×</button>` : "")
+        + `<span class="lrcs">${cells}</span></div>`;
     }
-    return h || `<div class="lbempty">${L("No loot seen on this boss yet.")}</div>`;
+    if (!h) h = `<div class="lbempty">${L("No loot seen on this boss yet.")}</div>`;
+    // (officiers / admins) sous le dernier loot, là où commencerait le nom d'un objet : « + », puis la ligne d'ajout
+    // (n° de l'objet ou lien Wowhead, Entrée = ajouté, infobulle lue sur Wowhead Forever)
+    if (isOfficerUser()) {
+      const pad = `<span class="wstar lbpad"></span><span class="lcic lbpad"></span>`;
+      h += lootAddKey === bkey
+        ? `<div class="lbitem lbnew">${pad}<input class="lbidin" data-lbid="${esc(bkey)}" placeholder="${esc(L("Item ID or Wowhead link"))}" autocomplete="off" spellcheck="false"><small class="mute">${L("Enter")}</small><button class="lbdel" data-lbaddx="1" data-help="${esc(L("Cancel"))}">×</button></div>`
+        : `<div class="lbitem lbplus">${pad}<button class="lbadd" data-lbadd="${esc(bkey)}" data-help="${esc(L("Add an item to this boss (its ID or Wowhead link)"))}">+</button></div>`;
+    }
+    return h;
   };
   for (const raid of raids) {
     const bosses = data[raid.key] || {};
@@ -527,8 +544,9 @@ function renderLootBoss() {
       const key = raid.key + "|" + b.name, bo = isOpen(key);
       const ban = b.banner && imgUrl(b.banner), ico = !ban && b.img && imgUrl(b.img);
       html += `<div class="lbblock${bo ? "" : " shut"}"><div class="lbgut"><button class="lbbtn${ban ? " ban" : ""}" data-lopen="${esc(key)}"${ban ? ` data-cimg="${esc(ban)}" data-crop="${cropAttr(b.bcrop)}"` : ""} data-help="${esc(L(b.name))} · ${items.length}"><span class="cimgbg"></span>`
-        + `${ico ? `<span class="lbimg" style="background-image:url('${ico}')"></span>` : ""}<b>${esc(L(b.name))}</b><small>${items.length}</small></button></div>`
-        + `<div class="lbrows">${bo ? itemsHtml(items) : `<div class="cfshut lbshut" data-lopen="${esc(key)}">${L("{0} items", items.length)}</div>`}</div></div>`;
+        + `${ico ? `<span class="lbimg" style="background-image:url('${ico}')"></span>` : ""}<b>${esc(L(b.name))}</b><small>${items.length}</small></button>`
+        + `</div>`
+        + `<div class="lbrows">${bo ? itemsHtml(items, key) : `<div class="cfshut lbshut" data-lopen="${esc(key)}">${L("{0} items", items.length)}</div>`}</div></div>`;
     }
     html += `</div>`;
   }
@@ -536,7 +554,7 @@ function renderLootBoss() {
   ensureItems(searching ? ids : ids.slice(0, 40));
   // défilement gardé quand un raid / boss est déplié ou replié ; hauteur des barres de raid d'avant (animation)
   const old = box.querySelector(".lbosses"), scroll = old ? old.scrollTop : 0, oldH = {}, oldB = {};
-  if (old) old.querySelectorAll(".lraidb").forEach(b => { oldH[b.dataset.lraid] = b.offsetHeight; });
+  if (old) old.querySelectorAll(".lraidb").forEach(b => { oldH[b.dataset.lraid] = { h: b.offsetHeight, w: b.offsetWidth }; });
   // boss : état et tailles d'avant (animation du bloc et du bouton)
   if (old) old.querySelectorAll(".lbbtn").forEach(b => {
     const blk = b.closest(".lbblock");
@@ -544,6 +562,8 @@ function renderLootBoss() {
   });
   box.innerHTML = `<div class="lbosses">${html || `<div class="empty-list">${L(searching ? "No item found." : "No raid in this phase.")}</div>`}</div>`;
   box.querySelector(".lbosses").scrollTop = scroll;
+  const addIn = box.querySelector(".lbidin");
+  if (addIn) addIn.focus();
   placeCrops(box);
   animateRaidBars(box, oldH);
   animateBossBlocks(box, oldB);
@@ -553,25 +573,30 @@ function renderLootBoss() {
 function animateRaidBars(box, oldH) {
   box.querySelectorAll(".lraidb").forEach(el => {
     // hauteur d'arrivée d'après l'état (un rendu en pleine animation mesurerait une hauteur intermédiaire)
-    const from = oldH[el.dataset.lraid], to = el.classList.contains("open") ? 34 : RAID_BAR_H, w = el.clientWidth;
-    if (!from || from === to) return;
+    // largeur aussi : repliée = 85 %, dépliée = 95 %, centrées
+    const old = oldH[el.dataset.lraid], to = el.classList.contains("open") ? 34 : RAID_BAR_H;
+    if (!old || old.h === to) return;
+    const from = old.h, bd = el.offsetWidth - el.clientWidth, toW = el.offsetWidth, fromW = old.w || toW;
     // transitions posées seulement le temps de l'animation (sinon chaque nouveau rendu ferait glisser l'image)
     const layers = [el, ...el.querySelectorAll(".cimgbg, .glass")];
-    const TR = "height .28s ease, font-size .28s ease, background-size .28s ease, background-position .28s ease";
+    const TR = "height .32s ease, width .32s ease, font-size .32s ease, background-size .32s ease, background-position .32s ease";
     el.style.height = from + "px";
-    placeCrop(el, w, from);
+    el.style.width = fromW + "px";
+    placeCrop(el, fromW - bd, from);
     void el.offsetHeight;
-    // lettres : taille de départ (l'autre état), puis celle de la classe (transition CSS)
+    // lettres : taille de départ (l'autre état), puis celle de la classe (transition CSS) ; 34 px replié, 26 px déplié
     const big = to < from;
-    el.querySelectorAll(".glass").forEach(g => { g.style.fontSize = parseFloat(getComputedStyle(g).fontSize) * (big ? 2 : 0.5) + "px"; });
+    el.querySelectorAll(".glass").forEach(g => { g.style.fontSize = parseFloat(getComputedStyle(g).fontSize) * (big ? 34 / 26 : 26 / 34) + "px"; });
     void el.offsetHeight;
     layers.forEach(x => { x.style.transition = TR; });
     el.style.height = to + "px";
+    el.style.width = toW + "px";
     el.querySelectorAll(".glass").forEach(g => { g.style.fontSize = ""; });
-    placeCrop(el, w, to);
+    placeCrop(el, toW - bd, to);
     el.addEventListener("transitionend", function done(e) {
       if (e.target !== el || e.propertyName !== "height") return;
       el.style.height = "";
+      el.style.width = "";
       layers.forEach(x => { x.style.transition = ""; });
       // fin de l'animation : lettres « verre » réalignées sur l'image (leur place a bougé avec leur taille)
       setTimeout(() => placeCrop(el), 40);
@@ -673,6 +698,14 @@ document.addEventListener("click", e => {
     for (const k of keys) set[k] = !all;
     render(); return;
   }
+  if ((el = e.target.closest("[data-lbadd]"))) { lootAddKey = lootAddKey === el.dataset.lbadd ? null : el.dataset.lbadd; render(); return; }
+  if (e.target.closest("[data-lbaddx]")) { lootAddKey = null; render(); return; }
+  if ((el = e.target.closest("[data-lbdel]"))) {
+    const k = el.dataset.lbdel, i = k.lastIndexOf("|"), [raid, boss] = bossKeyParts(k.slice(0, i));
+    el.disabled = true;
+    api().boss_loot_edit(raid, boss, k.slice(i + 1), "del").then(r => { if (r && r.ok === false) toast(r.error, true); reload(); });
+    return;
+  }
   if ((el = e.target.closest("[data-lopen]"))) {
     // recherche en cours : barres dépliées par défaut, repliables
     const k = el.dataset.lopen;
@@ -697,6 +730,21 @@ function fillLootTo(inp) {
 }
 document.addEventListener("input", e => { if (e.target.id === "lootToIn") fillLootTo(e.target); });
 document.addEventListener("keydown", e => {
+  // Tables : ligne d'ajout d'un objet à un boss (Entrée = ajouté, Échap = fermée)
+  if (e.target.classList && e.target.classList.contains("lbidin")) {
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); lootAddKey = null; render(); }
+    else if (e.key === "Enter" && e.target.value.trim() && !e.target.disabled) {
+      const inp = e.target, [raid, boss] = bossKeyParts(inp.dataset.lbid);
+      inp.disabled = true;
+      api().boss_loot_edit(raid, boss, inp.value.trim(), "add").then(r => {
+        if (!r || r.ok === false) { toast((r && r.error) || "Error", true); inp.disabled = false; inp.select(); return; }
+        if (r.item) { ST.items = ST.items || {}; ST.items[String(r.id)] = r.item; }
+        lootAddKey = null;
+        reload();
+      });
+    }
+    return;
+  }
   if (e.target.id === "lootToIn") {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); lootEdit = null; renderLoots(); }
     else if (e.key === "Enter") { const b = $("#lootToList button.kbsel") || $("#lootToList button"); if (b) b.click(); }
@@ -753,7 +801,7 @@ document.addEventListener("click", async e => {
   // ligne ajoutée à la main
   if (t.closest("[data-lootadd]")) { lootNew = { id: null, to: "", kind: "", t: now() }; renderLoots(); $("#lnItem").focus(); return; }
   if ((el = t.closest("[data-lnitem]"))) {
-    lootNew.id = +el.dataset.lnitem; lootNew.itemTxt = "";
+    lootNew.id = +el.dataset.lnitem; lootNew.itemTxt = ""; lootNew.listOpen = false;
     ensureItems([lootNew.id]);
     renderLoots(); $("#lnTo").focus(); return;
   }
@@ -779,7 +827,7 @@ document.addEventListener("click", async e => {
     reload(); return;
   }
   if (lootNew) {
-    if (!t.closest("#lnItem") && !t.closest("#lnItemList") && $("#lnItemList")) $("#lnItemList").hidden = true;
+    if (!t.closest("#lnItem") && !t.closest("#lnItemList") && $("#lnItemList")) { $("#lnItemList").hidden = true; lootNew.listOpen = false; }
     if (!t.closest("#lnTo") && !t.closest("#lnToList") && $("#lnToList")) $("#lnToList").hidden = true;
     if (!t.closest("#lnDate") && !t.closest("#lnCal") && $("#lnCal")) $("#lnCal").hidden = true;
   }
@@ -895,23 +943,71 @@ function renderLootWish() {
   ensureItems(ids);
   const head = T.own ? "" : `<div class="whead">${esc(L("Wishlist of {0}", T.who || "?"))}</div>`;
   box.innerHTML = `<div class="lbosses wishes">${head}${html}</div>`;
-  if (wishNew && !wishNew.id) { const inp = $("#wnItem"); if (inp) inp.focus(); }
+  if (wishNew && !wishNew.id) { const inp = $("#wnItem"); if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); } }
+  // déroulant ouvert : gardé ouvert d'un rendu à l'autre (noms chargés de Wowhead)
+  if (wishNew && wishNew.listOpen) fillWnItem();
 }
-function fillWnItem() {
-  const inp = $("#wnItem"), q = inp.value.trim(), list = $("#wnItemList");
-  const idm = q.match(/item[=:](\d+)/i) || q.match(/^(\d+)$/);
-  let html = "";
-  if (idm) html = `<button data-wnitem="${idm[1]}">${L("Item #{0}", idm[1])}</button>`;
-  else if (q.length >= 2) {
-    const ql = q.toLowerCase(), out = [];
-    for (const [id, name] of lootKnownItems()) if (name && String(name).toLowerCase().includes(ql)) out.push([id, name]);
-    html = out.slice(0, 30).map(([id, name]) => `<button data-wnitem="${id}" style="color:${QUALITY_COLOR[itemInfo(id).q] || "#fff"}">${esc(name)}</button>`).join("");
+// Wishlist, ajout à la main : déroulant en arbre raid > boss > objets (tables de loot : Settings > Phases, objets vus,
+// ajouts des officiers), phase la plus récente d'abord ; la frappe filtre par nom ou par n° (un lien Wowhead : son n°) ;
+// objets connus hors des tables qui correspondent : à la fin ; noms chargés de Wowhead au fil de l'ouverture
+function wishItemTree() {
+  const data = bossLootData([]), out = [];
+  for (const ph of PHASES.slice().reverse()) for (const raid of ph.raids) {
+    const bosses = data[raid.key] || {}, names = [], seen = new Set();
+    for (const b of raid.bosses || []) if (b.name && !seen.has(b.name)) { seen.add(b.name); names.push(b.name); }
+    for (const b of Object.keys(bosses).sort()) if (!seen.has(b) && b !== "Trash") { seen.add(b); names.push(b); }
+    names.push("Trash");
+    const list = names.map(b => ({ boss: b, ids: [...(bosses[b] || [])] })).filter(x => x.ids.length);
+    if (list.length) out.push({ raid, bosses: list });
   }
-  list.innerHTML = html || `<div class="help">${L(q.length < 2 ? "Type at least 2 letters, an ID or a Wowhead link." : "No item found.")}</div>`;
-  list.hidden = false;
+  return out;
 }
+function fillWnItem() { fillItemTree($("#wnItem"), $("#wnItemList"), "wnitem"); }
+// déroulant en arbre d'un champ objet ; attr = data-… des boutons (wnitem : Wishlist, lnitem : History)
+function fillItemTree(inp, list, attr) {
+  if (!inp || !list) return;
+  const q = inp.value.trim(), idm = q.match(/item[=:](\d+)/i) || q.match(/^(\d+)$/);
+  const ql = idm ? idm[1] : q.toLowerCase();
+  const match = id => !ql || String(id).includes(ql) || String(itemInfo(id).name || "").toLowerCase().includes(ql);
+  const itemBtn = id => { const it = itemInfo(id);
+    return `<button data-${attr}="${id}" class="wtitem"><span class="wtic"${it.icon ? ` style="background-image:url('${ICON_URL(it.icon)}')"` : ""}></span>`
+      + `<span style="color:${QUALITY_COLOR[it.q] || "#fff"}">${esc(it.name || "?")}</span><small>${id}</small></button>`; };
+  const tree = wishItemTree(), all = new Set();
+  let html = "";
+  for (const { raid, bosses } of tree) {
+    let rh = "";
+    for (const { boss, ids } of bosses) {
+      ids.forEach(id => all.add(String(id)));
+      const hit = ids.filter(match);
+      if (hit.length) rh += `<div class="wtboss"><span class="wthead">${esc(boss === "Trash" ? L("Trash") : boss)}</span><div class="wtitems">${hit.map(itemBtn).join("")}</div></div>`;
+    }
+    if (rh) html += `<div class="wtraid"><span class="wthead raid">${esc(raid.name)}</span><div class="wtbosses">${rh}</div></div>`;
+  }
+  // n° tapé hors des tables, ou objets connus (sacs, attributions) qui correspondent au nom
+  if (idm && !all.has(idm[1])) html = `<button data-${attr}="${idm[1]}">${L("Item #{0}", idm[1])}</button>` + html;
+  else if (!idm && ql.length >= 2) {
+    const other = [];
+    for (const [id, name] of lootKnownItems()) if (!all.has(String(id)) && name && String(name).toLowerCase().includes(ql)) other.push(id);
+    if (other.length) html += `<div class="wtraid"><span class="wthead raid">${esc(L("Other items"))}</span><div class="wtbosses"><div class="wtitems">${other.slice(0, 30).map(itemBtn).join("")}</div></div></div>`;
+  }
+  ensureItems([...all]);
+  const keep = list.hidden ? 0 : list.scrollTop;
+  list.innerHTML = html || `<div class="help">${L("No item found.")}</div>`;
+  list.classList.add("wtree");
+  list.hidden = false;
+  list.scrollTop = keep;
+}
+document.addEventListener("focusin", e => {
+  if (e.target.id === "wnItem" && wishNew) { wishNew.listOpen = true; fillWnItem(); }
+});
+document.addEventListener("mousedown", e => {
+  if (!wishNew || !wishNew.listOpen || e.target.closest("#wnItem, #wnItemList")) return;
+  wishNew.listOpen = false;
+  const l = $("#wnItemList");
+  if (l) l.hidden = true;
+});
 document.addEventListener("input", e => {
-  if (e.target.id === "wnItem" && wishNew) { wishNew.itemTxt = e.target.value; wishNew.id = null; fillWnItem(); }
+  if (e.target.id === "wnItem" && wishNew) { wishNew.itemTxt = e.target.value; wishNew.id = null; wishNew.listOpen = true; fillWnItem(); }
 });
 document.addEventListener("change", async e => {
   if (e.target.id === "wnChar" && wishNew) wishNew.char = e.target.value;
@@ -933,7 +1029,7 @@ document.addEventListener("click", async e => {
   }
   if (e.target.closest("[data-wadd]")) { const m = wishMine(); wishNew = { id: null, itemTxt: "", char: m[0] && m[0].name, k: "bis" }; renderLoots(); return; }
   if (e.target.closest("[data-wncancel]")) { wishNew = null; renderLoots(); return; }
-  if ((el = e.target.closest("[data-wnitem]"))) { wishNew.id = +el.dataset.wnitem; wishNew.itemTxt = ""; renderLoots(); return; }
+  if ((el = e.target.closest("[data-wnitem]"))) { wishNew.id = +el.dataset.wnitem; wishNew.itemTxt = ""; wishNew.listOpen = false; renderLoots(); return; }
   if (e.target.closest("[data-wnsave]")) {
     const n = wishNew;
     if (!n || !n.id || !n.char) { toast(L("Choose an item and a character."), true); return; }

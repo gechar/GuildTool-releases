@@ -195,9 +195,10 @@ def _rh_events_local(self, api_key, server, known):
 B._rh_events_local = _rh_events_local
 B.check_update = lambda self: None
 B.self_update = lambda self: {"ok": False, "error": "The web version is always up to date: reload the page."}
-for _name in ("win_minimize", "win_toggle_max", "win_resize"):
+for _name in ("win_minimize", "win_toggle_max", "win_resize", "win_drag"):
     setattr(B, _name, lambda self, *a: False)
 B.win_close = lambda self: self._presence(out=True)
+B.win_zoom = lambda self, scale=None: 1          # version web : zoom du navigateur
 _update_addon = B.update_addon
 
 

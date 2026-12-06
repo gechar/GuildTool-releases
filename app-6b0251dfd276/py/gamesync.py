@@ -17,7 +17,7 @@ import os
 import shutil
 import time
 
-SV_FILES = ("GuildTool.lua", "RCLootCouncil.lua", "RaidPlanner.lua")
+SV_FILES = ("GuildTool.lua", "GuildTool_Data.lua", "GuildTool_LC.lua", "RCLootCouncil.lua", "RaidPlanner.lua")
 TOC = "Interface/AddOns/GuildTool/GuildTool.toc"
 MANIFEST = "game/manifest.json"
 INDEX = ".gtsync.json"          # copie locale (version web) : {"t": date de l'envoi, "files": {chemin: sha1 (ou date)}}

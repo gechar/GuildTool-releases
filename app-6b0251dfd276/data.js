@@ -51,13 +51,15 @@ const isClass = c => m => m.class === c;
 const isSpec = (c, ...s) => m => m.class === c && s.includes(m.spec);
 // buffs de groupe (par groupe de 5)
 const GROUP_BUFFS = [
-  { key: "TA", icon: "spell_nature_brilliance", name: "Tranquil Air Totem", effect: "-20% threat", provider: "Shaman", test: isClass("SHAMAN") },
+  // totem d'air (totem: true) : Tranquil Air pour un groupe de casters (Ranged / Healer, aucun Melee), posé par un chaman
+  // du groupe autre que celui du Windfury : groupBuffs (Grace of Air, lui, touche tout le raid : RAID_BUFFS)
+  { key: "TA", icon: "spell_nature_brilliance", name: "Tranquil Air Totem", effect: "-20% threat", provider: "Shaman of a caster group (not the Windfury one)", test: isClass("SHAMAN"), totem: true },
   { key: "MS", icon: "spell_nature_manaregentotem", name: "Mana Spring Totem", effect: "Restores mana every 2 sec", provider: "Shaman", test: isClass("SHAMAN") },
   { key: "MTT", icon: "spell_frost_summonwaterelemental", name: "Mana Tide Totem", effect: "Restores mana to the party", provider: "Restoration Shaman", test: isSpec("SHAMAN", "Restoration") },
   { key: "VE", icon: "spell_shadow_unsummonbuilding", name: "Vampiric Embrace", effect: "Heals the party from Shadow damage", provider: "Shadow Priest", test: isSpec("PRIEST", "Shadow") },
   { key: "DI", icon: "spell_warlock_demonsoul", name: "Dark Inspiration", effect: "+15% Spirit for the party (Mind Blast, Mind Flay)", provider: "Shadow Priest (talent)", test: isSpec("PRIEST", "Shadow") },
 ];
-// buffs de raid (toute la compo). paladins = nombre de paladins requis : Salvation dès un paladin, puis une Greater
+// buffs de raid (toute la compo). shamans = nombre de chamans requis (Windfury : 1, Grace of Air : 2). paladins = nombre de paladins requis : Salvation dès un paladin, puis une Greater
 // Blessing par paladin dans cet ordre. hideOff = caché (pas grisé) quand absent.
 const RAID_BUFFS = [
   { key: "AB", icon: "spell_holy_magicalsentry", name: "Arcane Brilliance", effect: "+Intellect", provider: "Mage", test: isClass("MAGE") },
@@ -68,15 +70,14 @@ const RAID_BUFFS = [
   { key: "TSA", icon: "ability_trueshot", name: "Trueshot Aura", effect: "+Attack power", provider: "Beastmastery or Survival Hunter", test: isSpec("HUNTER", "Beastmastery", "Survival"), hideOff: true },
   { key: "LOTP", icon: "spell_nature_unyeildingstamina", name: "Leader of the Pack", effect: "+3% melee and ranged crit", provider: "Feral or Guardian Druid", test: isSpec("DRUID", "Feral", "Guardian") },
   { key: "MK", icon: "spell_nature_moonglow", name: "Moonkin Aura", effect: "+3% spell crit", provider: "Balance Druid", test: isSpec("DRUID", "Balance") },
-  { key: "WF", icon: "spell_nature_windfury", name: "Windfury Totem", effect: "Chance of an extra melee attack", provider: "Shaman", test: isClass("SHAMAN") },
-  { key: "GOA", icon: "spell_nature_invisibilitytotem", name: "Grace of Air Totem", effect: "+Agility", provider: "Shaman", test: isClass("SHAMAN") },
+  { key: "WF", icon: "spell_nature_windfury", name: "Windfury Totem", effect: "Chance of an extra melee attack", provider: "1st Shaman", test: isClass("SHAMAN"), shamans: 1 },
+  { key: "GOA", icon: "spell_nature_invisibilitytotem", name: "Grace of Air Totem", effect: "+Agility", provider: "2nd Shaman", test: isClass("SHAMAN"), shamans: 2 },
   { key: "SOE", icon: "spell_nature_earthbindtotem", name: "Strength of Earth Totem", effect: "+Strength", provider: "Shaman", test: isClass("SHAMAN") },
   { key: "FT", icon: "spell_nature_guardianward", name: "Flametongue Totem", effect: "Fire damage on weapon hits", provider: "Shaman", test: isClass("SHAMAN") },
   { key: "SAL", icon: "spell_holy_greaterblessingofsalvation", name: "Salvation", effect: "-30% threat", provider: "Any Paladin", paladins: 1 },
   { key: "GBK", icon: "spell_magic_greaterblessingofkings", name: "Greater Blessing of Kings", effect: "+10% all stats", provider: "1st Paladin (talent)", paladins: 1 },
   { key: "GBM", icon: "spell_holy_greaterblessingofkings", name: "Greater Blessing of Might", effect: "+Attack power", provider: "2nd Paladin", paladins: 2 },
   { key: "GBW", icon: "spell_holy_greaterblessingofwisdom", name: "Greater Blessing of Wisdom", effect: "+Mana every 5 sec", provider: "3rd Paladin", paladins: 3 },
-  { key: "GBL", icon: "spell_holy_greaterblessingoflight", name: "Greater Blessing of Light", effect: "+Healing received", provider: "4th Paladin", paladins: 4 },
 ];
 // debuffs sur les boss ; vars = variantes selon la classe qui l'apporte (icône / nom remplacés)
 const RAID_DEBUFFS = [
@@ -93,15 +94,35 @@ const RAID_DEBUFFS = [
 const isMeleeUnit = m => (m.role === "Melee" || m.role === "Tank") && m.class !== "SHAMAN" && m.class !== "HUNTER";
 const classCount = members => members.reduce((n, m) => (m.class && (n[m.class] = (n[m.class] || 0) + 1), n), {});
 
-function groupBuffs(members) {
-  const on = {};
-  for (const b of GROUP_BUFFS) if (members.some(b.test)) on[b.key] = true;
-  return { on };
+// groupe du chaman qui pose Windfury (1 n° de groupe, 0 = aucun chaman) : un groupe à 2+ chamans (le dernier), sinon le
+// groupe du dernier chaman de la compo. classes[slot] = classe du perso du slot (1 .. size)
+function wfGroup(classes, size) {
+  let last = 0, multi = 0;
+  const n = {};
+  for (let s = 1; s <= size; s++) {
+    if (classes[s] !== "SHAMAN") continue;
+    const g = Math.ceil(s / 5);
+    last = g;
+    n[g] = (n[g] || 0) + 1;
+    if (n[g] >= 2) multi = g;
+  }
+  return multi || last;
+}
+// -> { on, hide } ; wf = le chaman du Windfury est dans ce groupe. Tranquil Air : posé par un autre chaman d'un groupe
+// de casters ; caché pour un groupe qui compte une mêlée
+function groupBuffs(members, wf) {
+  const on = {}, hide = {};
+  for (const b of GROUP_BUFFS) if (!b.totem && members.some(b.test)) on[b.key] = true;
+  const sha = members.filter(isClass("SHAMAN")).length - (wf ? 1 : 0);
+  const melee = members.some(m => m.role === "Melee"), caster = !melee && members.some(m => m.role === "Ranged" || m.role === "Healer");
+  on.TA = caster && sha > 0;
+  hide.TA = !caster;
+  return { on, hide };
 }
 
 function raidBuffs(members) {
-  const on = {}, paladins = classCount(members).PALADIN || 0;
-  for (const b of RAID_BUFFS) on[b.key] = b.paladins ? paladins >= b.paladins : members.some(b.test);
+  const on = {}, n = classCount(members), paladins = n.PALADIN || 0, shamans = n.SHAMAN || 0;
+  for (const b of RAID_BUFFS) on[b.key] = b.paladins ? paladins >= b.paladins : b.shamans ? shamans >= b.shamans : members.some(b.test);
   return on;
 }
 

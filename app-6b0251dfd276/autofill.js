@@ -10,6 +10,7 @@
 //    compos suivantes. Les joueurs déjà placés restent (Autofill complète, ne remplace pas)
 // 4. groupes : préférence de l'étape qui a choisi le perso, sinon heals 4, Shadow / Balance 4 > 3, tanks 1,
 //    mêlées et chasseurs 2 > 1, casters 3 > 4 (sans Shadow / Balance) > 1 > 2 ; chamans dans des groupes distincts
+//    ; Ret dispersés (un par groupe, le 1er avec le paladin tank) ; Feral placés après les autres mêlées
 // 5. affinités (Preference Score, exe seulement : afSocial) : échanges de nouveaux venus entre compos qui augmentent
 //    le score social, sans rien perdre (même rôle, aucune compo ne perd tank / heal / buff, classes toujours réparties)
 const AF_TANKS = 2;
@@ -49,7 +50,6 @@ const AF_STEPS = [
   { need: c => afCount(c, afC("PALADIN")) < 1, opts: [{ t: afC("PALADIN") }] },                            // Kings + Salvation
   { need: c => afCount(c, afC("PALADIN")) < 2, opts: [{ t: afC("PALADIN") }] },                            // Might
   { need: c => afCount(c, afC("PALADIN")) < 3, opts: [{ t: afC("PALADIN") }] },                            // Wisdom
-  { need: c => afCount(c, afC("PALADIN")) < 4, opts: [{ t: afC("PALADIN") }] },                            // Light
 ];
 
 // présence incertaine (Late, Tentative, Bench) : répartie entre les compos
@@ -199,14 +199,17 @@ function afGroupPrefs(u, members, prefs, G) {
   if (G > 4) for (const g of out.slice()) if (g + 4 <= G && !out.includes(g + 4)) out.push(g + 4);
   return out;
 }
-// ordre de placement : persos choisis pour un buff (ordre des étapes), puis heals, tanks, Shadow / Balance, mêlées,
+// paladin Retribution (Shockadin compris) : aura dispersée, un Ret par groupe au plus tant que possible
+const afRet = u => u.class === "PALADIN" && (u.spec === "Retribution" || u.spec === "Shockadin");
+// ordre de placement : persos choisis pour un buff (ordre des étapes), puis heals, tanks, Shadow / Balance, mêlées
+// (Ret d'abord, aura dispersée ; Feral en dernier, sans Windfury : le premier à déborder dans un groupe de casters),
 // chasseurs, casters
 function afPlaceRank(u, prefs) {
   if ((prefs && prefs.get(u)) || (u.class === "SHAMAN" && AF_SHAMAN_GROUPS[u.spec])) return 0;
   if (u.role === "Healer") return 1;
   if (u.role === "Tank") return 2;
   if (afShadowBal(u)) return 3;
-  if (u.role === "Melee") return 4;
+  if (u.role === "Melee") return afRet(u) ? 4 : u.class === "DRUID" ? 4.4 : 4.2;
   if (u.class === "HUNTER") return 5;
   return 6;
 }
@@ -233,6 +236,13 @@ function afFreeSlot(bySlot, u, size, prefs) {
   // chamans dispersés au maximum : groupe avec le moins de chamans d'abord (à égalité, l'ordre voulu)
   const shams = g => { let n = 0; for (let s = (g - 1) * 5 + 1; s <= g * 5; s++) if (bySlot[s] && bySlot[s].class === "SHAMAN") n++; return n; };
   if (u.class === "SHAMAN") list = list.map((g, i) => [g, shams(g), i]).sort((a, b) => a[1] - b[1] || a[2] - b[2]).map(x => x[0]);
+  // Ret dispersés au maximum : groupe avec le moins de Ret d'abord ; à égalité, celui d'un paladin tank (Protection),
+  // puis l'ordre voulu
+  if (afRet(u)) {
+    const inG = (g, t) => { let n = 0; for (let s = (g - 1) * 5 + 1; s <= g * 5; s++) if (bySlot[s] && t(bySlot[s])) n++; return n; };
+    const palTank = x => x.class === "PALADIN" && x.role === "Tank";
+    list = list.map((g, i) => [g, inG(g, afRet), inG(g, palTank) ? 0 : 1, i]).sort((a, b) => a[1] - b[1] || a[2] - b[2] || a[3] - b[3]).map(x => x[0]);
+  }
   for (const g of list) for (let s = (g - 1) * 5 + 1; s <= g * 5; s++) if (!bySlot[s]) return s;
   return null;
 }

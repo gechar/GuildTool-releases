@@ -8,6 +8,7 @@
 import base64
 import ctypes
 import io
+import datetime
 import json
 import os
 import re
@@ -28,11 +29,28 @@ import cloud
 import luaio
 import remote
 
-APP_VERSION = "2.34.0"
+APP_VERSION = "2.36.5"
 # addon du même numéro, joint à chaque release GitHub (package_addon.py) : installé par l'exe (update_addon)
-ADDON_ZIP_URL = "https://github.com/gechar/GuildTool-releases/releases/download/v%s/GuildTool.zip"
+ADDON_ZIP_URL = "https://github.com/gechar/GuildTool-releases/releases/download/v%s/%s.zip"
+ADDON_ZIP = "GuildTool_ADDON"      # les 3 addons dans un seul zip de la release (depuis la 2.36.2)
+DATA_ADDON = "GuildTool_Data"      # addon léger (sans fenêtre) : relève et partage seulement les infos des persos
+LC_ADDON = "GuildTool_LC"          # /tlc (loot council) : addon à part, utilisable sans l'addon complet
 
 APP_DIR = os.environ.get("GUILDTOOL_HOME") or os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "GuildTool")
+
+
+def host_log(*a):
+    """Journal de l'exe (APPDATA\\GuildTool\\host.log, comme sync.log) : relais des persos des joueurs sans l'appli…"""
+    try:
+        path = os.path.join(APP_DIR, "host.log")
+        if os.path.exists(path) and os.path.getsize(path) > 200_000:
+            os.replace(path, path + ".old")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + " ".join(str(x) for x in a) + "\n")
+    except OSError:
+        pass
+
+
 # Ancien nom du projet (Raid Planner) : dossier de l'exe et SavedVariables repris au premier lancement
 OLD_APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "RaidPlanner" + "Bridge")
 OLD_ADDON, OLD_DB = "RaidPlanner", "RaidPlanner" + "DB"
@@ -107,15 +125,10 @@ def _load(path, default):
     return out
 
 
-# Boss et loots FACTICES de Mount Hyjal (tests de l'onglet Loots > Tables et de la wishlist) : ajoutés à la vue des tables
-# (appli et Import.lua), jamais enregistrés ni envoyés à la guilde. À retirer quand les vraies tables seront remplies.
-TEST_BOSS_LOOT = {"hyjal": {
-    "Rage Winterchill (test)": [16800, 18203, 17063, 16808],
-    "Anetheron (test)": [16834, 16866, 16921, 18821],
-    "Kaz'rogal (test)": [17076, 18814, 17103, 19137],
-    "Azgalor (test)": [18815, 17102, 16901, 16915],
-    "Archimonde (test)": [19019, 17082, 17104, 18816],
-}}
+# anciens boss FACTICES de Mount Hyjal (« … (test) », tests de Loots > Tables) : retirés ; ceux recopiés dans les tables
+# de la guilde (loots vus, modifications) sont ignorés à la lecture et purgés
+def _test_boss(name):
+    return str(name or "").endswith(" (test)")
 # rolls possibles d'un objet de wishlist (= LOOT_KIND de loots.js, sans DE / Vendor)
 WISH_KINDS = ("bis", "upp", "up", "os", "pvp", "mog")
 
@@ -242,14 +255,24 @@ def _merge_svs(dbs):
     return out
 
 
+DISCORD_ROLES = ("officier", "titulaire", "la releve")     # rôle Discord montré dans Members (= web/social.js)
+
+
+def _role_key(s):
+    """Nom de rôle comparable : sans accents, minuscules (« La Relève » -> « la releve »)."""
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFD", str(s or "")) if not unicodedata.combining(c)).strip().lower()
+
+
 def _signature(value):
     """Empreinte d'une valeur (détecte un vrai changement sans tout comparer)."""
     import hashlib
     return hashlib.sha1(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
-TAB_PAGES = ("calendar", "comps", "assigns", "members", "loots", "craft")
-TAB_KEYS = ("bgAlpha", "tabsAlpha", "listGlass")
+TAB_PAGES = ("calendar", "comps", "assigns", "logs", "members", "loots", "craft", "settings")
+# fond (opac / flou), cadres de l'onglet (Frames : tabsAlpha / listGlass), barre du haut (Header : hdrAlpha / hdrGlass)
+TAB_KEYS = ("bgAlpha", "bgBlur", "tabsAlpha", "listGlass", "hdrAlpha", "hdrGlass")
 
 
 # ---------------------------------------------------------------- Bislist : stats des objets (infobulle Wowhead)
@@ -341,7 +364,8 @@ def _crop_rect(v):
 
 
 def _clean_tabs(tabs):
-    """Réglages d'apparence propres à un onglet : {onglet: {bgAlpha, tabsAlpha, listGlass}} (0 à 1)."""
+    """Réglages d'apparence propres à un onglet : {onglet: {bgAlpha, bgBlur, tabsAlpha, listGlass, hdrAlpha, hdrGlass}}
+    (0 à 1)."""
     out = {}
     for page, vals in (tabs or {}).items():
         if page in TAB_PAGES and isinstance(vals, dict):
@@ -383,9 +407,13 @@ def _set_clipboard(text):
 class Bridge:
     """Méthodes appelées depuis le JavaScript (window.pywebview.api.*)."""
     UPDATE_KEY = "lastUpdate"      # config : dernière mise à jour de l'exe tentée (GuildTool Sync a la sienne)
+    HOST = "exe"                   # Import.lua « app.kind » : l'appli complète ou GuildTool Sync (« sync »)
 
     def __init__(self):
         self._lock = threading.RLock()
+        self._closing = False      # appli en train de se fermer : Import.lua dit à l'addon qu'elle ne tourne plus
+        # exe unique (sync.py) : l'hôte (icône près de l'horloge) et la fenêtre de l'appli ; sinon fenêtre 0
+        self._host, self._window = None, None
         self._config = _load(CONFIG_PATH, DEFAULT_CONFIG)
         if not self._config["wowPath"]:
             self._config["wowPath"] = _guess_wow_path()
@@ -524,7 +552,8 @@ class Bridge:
     # ------------------------------------------------------------ SavedVariables
     def _read_sv(self):
         """SavedVariables de tous les comptes / licences choisis, fusionnés (le plus récent gagne)."""
-        paths = [p for p in (self._sv_path(d) for d in self._account_folders()) if os.path.exists(p)]
+        paths = [p for d in self._account_folders() for p in (self._sv_path(d), self._sv_path(d, DATA_ADDON), self._sv_path(d, LC_ADDON))
+                 if os.path.exists(p)]
         if not paths:
             self._sv, self._sv_mtime = {}, 0
             self._sv_error = "SavedVariables not found yet: open the addon in game once, then /reload."
@@ -536,7 +565,8 @@ class Bridge:
         try:
             for p, mtime in stamp:
                 with open(p, encoding="utf-8", errors="replace") as f:
-                    db = luaio.parse_savedvariables(f.read()).get("GuildToolDB") or {}
+                    sv = luaio.parse_savedvariables(f.read())
+                db = sv.get("GuildToolDB") or sv.get("GuildToolDataDB") or sv.get("GuildToolLCDB") or {}
                 if isinstance(db, dict):
                     dbs.append((mtime, db))
             self._sv_error = ""
@@ -558,6 +588,8 @@ class Bridge:
         self._merge_loot([r for _, d in dbs for r in _as_list(d.get("lootHistory")) if isinstance(r, dict)], edits)
         self._merge_boss_ed([d.get("bossLootEdits") for _, d in dbs])
         self._merge_boss_loot([d.get("bossLoot") for _, d in dbs])
+        self._merge_game_picks()
+        self._merge_recipe_cats()
         self._game_publish(dbs)
         self._merge_sv_comps()
         self._resolve_all()
@@ -687,14 +719,25 @@ class Bridge:
         return sorted(out, key=lambda r: -int(r.get("t") or 0))
 
     def _boss_loot_view(self):
-        """Tables de loot montrées (appli, jeu) : celles de la guilde + les boss / loots factices de test (TEST_BOSS_LOOT)."""
-        view = {r: {b: dict(its) for b, its in bs.items()} for r, bs in (self._data.get("bossLoot") or {}).items()}
-        for raid, bosses in TEST_BOSS_LOOT.items():
-            for boss, ids in bosses.items():
-                cur = view.setdefault(raid, {}).setdefault(boss, {})
-                for i in ids:
-                    cur.setdefault(str(i), 0)
-        return view
+        """Tables de loot montrées (appli, jeu) : celles de la guilde (sans les anciens boss de test)."""
+        self._purge_test_bosses()
+        return {r: {b: dict(its) for b, its in bs.items() if not _test_boss(b)}
+                for r, bs in (self._data.get("bossLoot") or {}).items()}
+
+    def _purge_test_bosses(self):
+        """Anciens boss de test (« … (test) ») retirés des loots vus et des modifications ; la table nettoyée repart à la
+        guilde (date plus récente)."""
+        store, ed, gone = self._data.get("bossLoot") or {}, self._data.get("bossLootEd") or {}, False
+        for raid in list(store):
+            for boss in [b for b in store[raid] if _test_boss(b)]:
+                del store[raid][boss]
+                gone = True
+        for key in [k for k in ed if _test_boss(str(k).split("|")[1] if str(k).count("|") == 2 else "")]:
+            del ed[key]
+            gone = True
+        if gone:
+            self._data["bossLootT"] = remote.now()
+            _save(DATA_PATH, self._data)
 
     # ------------------------------------------------------------ wishlist (par perso, partagée avec le perso)
     @staticmethod
@@ -758,6 +801,33 @@ class Bridge:
             _save(DATA_PATH, self._data)
             self._safe_write()
         return {"ok": True, "flags": self._guild_flags()}
+
+    def _help_texts(self):
+        """Textes d'aide (bouton « ? ») écrits par les officiers {page: texte} ; page absente = texte par défaut."""
+        h = (self._data.get("guildSettings") or {}).get("help")
+        return {str(k): str(v) for k, v in h.items() if isinstance(v, str)} if isinstance(h, dict) else {}
+
+    def set_help_text(self, page, text):
+        """(officier) Texte d'aide d'une page (onglet ou sous-onglet) ; vide = retour au texte par défaut."""
+        if not self.can_admin():
+            return {"ok": False, "error": "Officers only."}
+        page = str(page or "")[:40]
+        if not re.match(r"^[a-z]+(:[a-z]+)?$", page):
+            return {"ok": False, "error": "Bad page."}
+        with self._lock:
+            gs = dict(self._data.get("guildSettings") or {})
+            h = dict(gs.get("help") or {})
+            text = str(text or "").strip()[:3000]
+            if text:
+                h[page] = text
+            else:
+                h.pop(page, None)
+            gs["help"] = h
+            gs["t"] = remote.now()
+            self._data["guildSettings"] = gs
+            _save(DATA_PATH, self._data)
+            self._safe_write()
+        return {"ok": True, "help": self._help_texts()}
 
     def _wish_arch_hide(self):
         """Archives de wishlist retirées par un officier {« perso|objet »: 1} (réglages de la guilde) ; les retraits faits
@@ -883,6 +953,42 @@ class Bridge:
                 out.setdefault(i, {}).setdefault(cls, []).append({k: v for k, v in (("s", spec), ("e", round(e, 1) if e else None), ("b", best)) if v})
         return out
 
+    def _bis_game(self):
+        """Loots > Bislist en jeu (lecture seule) : {"specs": {"CLASSE:Spé": {ep, talents, ph, sets}}, "stats": {objet:
+        {stat Pawn: valeur}}, "items": {objet: {n, q, ic}}} ; objets de tous les sets (toutes phases)."""
+        bis = self._data.get("bis") or {}
+        specs, ids = {}, set()
+        for key, d in bis.items():
+            if not isinstance(d, dict):
+                continue
+            def clean_sets(lst):
+                out = []
+                for st in lst or []:
+                    if not isinstance(st, dict):
+                        continue
+                    g = {str(k): int(v) for k, v in (st.get("g") or {}).items() if str(v).isdigit()}
+                    ids.update(str(v) for v in g.values())
+                    o = {"n": st.get("n") or "", "g": g}
+                    if st.get("c"):
+                        o["c"] = True
+                    if st.get("own"):
+                        o["own"], o["talents"] = True, {str(k): int(v) for k, v in (st.get("talents") or {}).items()}
+                    out.append(o)
+                return out
+            specs[key] = {"ep": d.get("ep") or {}, "talents": {str(k): int(v) for k, v in (d.get("talents") or {}).items()},
+                          "sets": clean_sets(d.get("sets")),
+                          "ph": {str(p): clean_sets(lst) for p, lst in (d.get("ph") or {}).items() if lst}}
+        cache = self._data.get("items") or {}
+        stats, items = {}, {}
+        for i in ids:
+            c = cache.get(i) or {}
+            st = bis_item_stats(c.get("tt"))
+            if st:
+                stats[i] = st
+            if c.get("n"):
+                items[i] = {"n": c.get("n"), "q": int(c.get("q") or 1), "ic": c.get("icon") or ""}
+        return {"specs": specs, "stats": stats, "items": items} if specs else {}
+
     def wishlist_set(self, char, items):
         """Remplace la wishlist d'un de mes persos (appli) ; partagée au prochain envoi des persos, exportée au jeu."""
         with self._lock:
@@ -903,7 +1009,7 @@ class Bridge:
                 if not isinstance(bosses, dict):
                     continue
                 for boss, items in bosses.items():
-                    if not isinstance(items, dict):
+                    if not isinstance(items, dict) or _test_boss(boss):
                         continue
                     cur = store.setdefault(str(raid), {}).setdefault(str(boss)[:60], {})
                     for iid, when in items.items():
@@ -927,6 +1033,8 @@ class Bridge:
                 parts = str(key).split("|")
                 if len(parts) != 3 or not parts[2].isdigit() or not isinstance(e, dict) or e.get("op") not in ("add", "del"):
                     continue
+                if _test_boss(parts[1]):
+                    continue
                 if int(e.get("t") or 0) > int((ed.get(key) or {}).get("t") or 0):
                     ed[key] = {"op": e["op"], "t": int(e.get("t") or 0)}
                     changed = True
@@ -944,6 +1052,30 @@ class Bridge:
             self._data["bossLootT"] = remote.now() if t is None else max(int(t), int(self._data.get("bossLootT") or 0))
             _save(DATA_PATH, self._data)
         return changed
+
+    def boss_loot_edit(self, raid, boss, item, op):
+        """(officiers) Loots > Tables : objet ajouté à la table d'un boss (son n° ou un lien Wowhead ; vérifié sur
+        Wowhead Forever, sinon Classic, infobulle gardée) ou retiré (op « del »). Même modification que celles faites en
+        jeu (bossLootEd), partagée avec la guilde. Officiers / admins du serveur Discord seulement."""
+        cl = self._cloud
+        if not (cl.logged and cl.guild_id and (cl.officer or self.is_admin())):
+            return {"ok": False, "error": "Officers only."}
+        m = re.search(r"item[=/](\d+)", str(item or "")) or re.search(r"(\d+)", str(item or ""))
+        if not (m and raid and boss and op in ("add", "del")):
+            return {"ok": False, "error": "Type the item ID (or its Wowhead link)."}
+        iid, info = m.group(1), None
+        if op == "add":
+            info = self.item_info([int(iid)]).get(iid)
+            if not info or not info.get("n"):
+                return {"ok": False, "error": "Item %s not found on Wowhead." % iid}
+        key = "%s|%s|%s" % (raid, str(boss)[:60], iid)
+        with self._lock:
+            # toujours plus récente que la modification précédente du même objet (ajout puis retrait dans la seconde)
+            t = max(remote.now(), int(((self._data.get("bossLootEd") or {}).get(key) or {}).get("t") or 0) + 1)
+            self._merge_boss_ed([{key: {"op": op, "t": t}}])
+            self._safe_write()
+        self.live(True)                 # envoyé tout de suite à la guilde (officier)
+        return {"ok": True, "id": int(iid), "item": info}
 
     def _game_publish(self, dbs):
         """Réglages publiés en jeu par un officier (Settings > Publish guild settings, écrits au /reload) : l'apparence
@@ -1112,9 +1244,10 @@ class Bridge:
         r = self._sv.get("roster") or {}
         if not isinstance(r, dict):
             return {}
-        auto = self._auto_tags()
-        if auto:
-            r = {n: ({**e, "tag": auto[n]} if n in auto and isinstance(e, dict) else e) for n, e in r.items()}
+        # pseudo annoncé en jeu (joueur sans l'appli) < perso partagé par un joueur connecté à l'appli
+        auto, edits = self._all_tags(), self._tag_edits()
+        if auto or edits:
+            r = {n: ({**e, "tag": auto.get(n)} if (n in auto or n in edits) and isinstance(e, dict) else e) for n, e in r.items()}
         return r
 
     # ------------------------------------------------------------ liaison inscription -> joueur -> perso
@@ -1288,14 +1421,25 @@ class Bridge:
         payload = {"t": remote.now(), "events": events, "weeks": weeks, "specs": specs, "specIcons": icons,
                    "charSpecs": {k: v[:2] for k, v in self._data["charSpecs"].items()},
                    "appearance": dict(self._appearance()),
-                   "absences": self._absences(), "absT": self._data.get("absT", 0),
+                   "absences": self._absences(), "absWeekdays": self._data.get("absWeekdays") or [], "absT": self._data.get("absT", 0),
+                   "absWeekdays": self._data.get("absWeekdays") or [],
                    "phases": self._lua_phases(), "presets": self._data.get("presets") or {},
                    "assigns": self._assigns(),
                    # nom de la guilde, lecture seule (membre sans droits d'officier), persos cachés (jamais envoyés)
                    "guildTitle": self._title(), "readOnly": not self.can_edit(),
                    # commande de l'addon choisie par un admin ; tags Discord trouvés par l'exe (liaison auto) ;
                    # persos des officiers (droits temporaires compris) : seuls à pouvoir modifier en jeu
-                   "slash": self._slash(), "charTags": self._auto_tags(), "officers": self._officer_chars(),
+                   "slash": self._slash(), "charTags": self._all_tags(), "officers": self._officer_chars(),
+                   # l'appli (ou GuildTool Sync) tourne : l'addon ne demande pas le pseudo Discord et l'annonce aux
+                   # autres joueurs (pastille verte dans Members) ; « on » faux à sa fermeture
+                   "app": {"on": not self._closing, "kind": self.HOST, "t": remote.now()},
+                   # pseudo Discord du compte connecté, annuaire du serveur Discord (pseudo -> nom, rôle, admin /
+                   # officier : pseudos interdits aux joueurs sans l'appli), spés / Main choisies dans Members
+                   "myTag": self._my_tag(), "discordDir": self._discord_dir(),
+                   # persos de CE PC : l'addon ne croit l'Import (appli qui tourne, pseudo) que pour eux (dossier copié)
+                   "mine": {c["name"]: True for c in self._my_chars()},
+                   "discordDirT": int((self._data.get("discordMembers") or {}).get("t") or 0),
+                   "specPicks": {n: {k: v for k, v in p.items() if k in ("m", "o", "mn", "t")} for n, p in self._spec_picks().items()},
                    # calendrier : notes de la guilde, salon Main Raid (ses events en premier), icônes des réactions
                    "notes": {d: n.get("text") for d, n in (self._data.get("notes") or {}).items() if n.get("text")},
                    "mainChannel": self._rh_settings().get("rhMainChannel") or "",
@@ -1316,19 +1460,23 @@ class Bridge:
                    "lootCounts": self._loot_counts(), "lootT": remote.now(),
                    # onglet Loots du jeu : attributions de la base (sans infobulles)
                    "lootDB": self._loot_list(), "bossLoot": self._boss_loot_view(), "wishlists": self._wishlists_view(),
-                   "bossLootEd": self._data.get("bossLootEd") or {},
+                   "bossLootEd": {k: e for k, e in (self._data.get("bossLootEd") or {}).items() if "(test)|" not in k},
                    # date de mes wishlists (le jeu garde ses propres modifications si elles sont plus récentes)
                    "wishlistT": {n: int(w.get("t") or 0) for n, w in self._wishlist().items()},
                    # vues de Loots cachées aux membres, archives de wishlist retirées par un officier
-                   "guildFlags": self._guild_flags(), "wishArchHide": self._wish_arch_hide(),
+                   "guildFlags": self._guild_flags(), "helpTexts": self._help_texts(), "wishArchHide": self._wish_arch_hide(),
                    # Bislist : EP des objets de raid pour chaque spé, meilleur set qui les contient (infobulle)
                    "bisTip": self._bis_tip(),
+                   # Loots > Bislist en jeu : sets, poids, talents, stats des objets des sets
+                   "bisList": self._bis_game(),
                    # poids EP de chaque spé (Bislist) : différence d'EP des réactions de /tlc
                    "bisEP": {k: d["ep"] for k, d in (self._data.get("bis") or {}).items() if isinstance(d, dict) and d.get("ep")},
                    # images de fond des persos (détail de Members) : textures media/chars
                    "charImages": self._char_images(game=True),
                    # spé principale de chaque perso (inscription à l'Event Class Raid-Helper, sinon talents)
                    "mainSpecs": self._main_specs(),
+                   # onglet Craft du jeu : qui connaît chaque recette (n° de sort de la liste), catégories du jeu
+                   "craftKnow": self._craft_know(), "recipeCats": self._data.get("recipeCats") or {},
                    # réglages par défaut publiés par la guilde (bouton « Default settings » de /two et /tlc)
                    "guildAppearance": {k: v for k, v in (self._data.get("guildAppearance") or {}).items() if k not in ("t", "bg")} or None,
                    "guildLootAp": {k: v for k, v in (self._data.get("guildLootAp") or {}).items() if k != "t"} or None}
@@ -1341,6 +1489,40 @@ class Bridge:
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(text)
         os.replace(tmp, path)
+        self._write_data_import(payload)
+        self._write_lc_import(payload)
+
+    def _write_lc_import(self, payload):
+        """/tlc seul (GuildTool_LC installé) : son Import.lua (GuildToolLCImport) : officiers, attributions, wishlists,
+        EP de la Bislist, spés, compos, events (SoftRes), phases, apparence (avec l'addon complet, il lit le sien)."""
+        folder = os.path.join(self._config["wowPath"], "Interface", "AddOns", LC_ADDON)
+        if not os.path.isdir(folder):
+            return
+        keys = ("t", "officers", "admins", "hidden", "lootCounts", "lootT", "lootDB", "wishlists", "wishlistT", "bisEP",
+                "mainSpecs", "guildLootAp", "guildTitle", "appearance", "specs", "events", "weeks", "phases")
+        data = {k: payload.get(k) for k in keys if payload.get(k) is not None}
+        text = ("-- Generated by Guild Tool on %s. Do not edit.\nGuildToolLCImport = %s\n"
+                % (time.strftime("%Y-%m-%d %H:%M:%S"), luaio.to_lua(data)))
+        path = os.path.join(folder, "Import.lua")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(path + ".tmp", path)
+
+    def _write_data_import(self, payload):
+        """Addon léger GuildTool_Data installé : son Import.lua (GuildToolDataImport), le strict nécessaire (appli qui
+        tourne, pseudo du compte, annuaire Discord, spés choisies, persos cachés, pseudos / officiers, langue)."""
+        folder = os.path.join(self._config["wowPath"], "Interface", "AddOns", DATA_ADDON)
+        if not os.path.isdir(folder):
+            return
+        keys = ("t", "app", "myTag", "mine", "discordDir", "discordDirT", "specPicks", "hidden", "charTags", "officers", "admins")
+        data = {k: payload.get(k) for k in keys if payload.get(k) is not None}
+        data["lang"] = (payload.get("appearance") or {}).get("lang")
+        text = ("-- Generated by Guild Tool on %s. Do not edit.\nGuildToolDataImport = %s\n"
+                % (time.strftime("%Y-%m-%d %H:%M:%S"), luaio.to_lua(data)))
+        path = os.path.join(folder, "Import.lua")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(path + ".tmp", path)
 
     # ------------------------------------------------------------ API JavaScript
     def get_state(self):
@@ -1363,9 +1545,9 @@ class Bridge:
                 "ccomps": self._data.get("ccomps") or {}, "charGone": self._char_gone(), "charTrash": self._char_trash(),
                 "guildAbs": self._data.get("guildAbs") or {}, "charOwners": self._char_owners(),
                 "mainSpecs": self._main_specs(), "online": self._online(), "lootDB": self._loot_list(),
-                "bossLoot": self._boss_loot_view(), "bossLootEd": self._data.get("bossLootEd") or {},
+                "bossLoot": self._boss_loot_view(), "bossLootEd": {k: e for k, e in (self._data.get("bossLootEd") or {}).items() if "(test)|" not in k},
                 "wishlists": self._wishlists_view(), "charImages": self._char_images(),
-                "guildFlags": self._guild_flags(), "wishArchHide": self._wish_arch_hide(), "bis": self._data.get("bis") or {},
+                "guildFlags": self._guild_flags(), "helpTexts": self._help_texts(), "wishArchHide": self._wish_arch_hide(), "bis": self._data.get("bis") or {},
                 # utilisateurs de Guild Tool de la guilde (Bislist : « Allow Edit », choisis par les officiers)
                 "guildUsers": sorted(({"id": str(m.get("discord_id")), "n": m.get("nick") or m.get("name") or m.get("username") or "?",
                                        "u": m.get("username") or "", "r": [r.get("id") for r in m.get("roles") or [] if isinstance(r, dict)],
@@ -1383,6 +1565,8 @@ class Bridge:
                 "svSpecs": self._sv.get("specs") or {},
                 "specs": self._data["specs"],
                 "specPicks": self._spec_picks(),
+                # onglet Craft : catégories du jeu des recettes (relevées par l'addon à l'ouverture d'un métier)
+                "recipeCats": self._data.get("recipeCats") or {},
                 "derivedSpecs": getattr(self, "_derived_specs", {}),
                 "lastSync": self._data["lastSync"],
                 "lastError": self._data["lastError"],
@@ -1392,7 +1576,7 @@ class Bridge:
                 "order": ui.get("order") or ["spec", "class", "player", "alpha"],
                 "specIcons": self._spec_icon_urls(),
                 "appearance": self._appearance(),
-                "absences": self._absences(),
+                "absences": self._absences(), "absWeekdays": self._data.get("absWeekdays") or [],
                 "bgUrl": self._bg_url(),
                 "winRatio": WIN_W / WIN_H,
                 "minLevel": self.min_level(),
@@ -1417,10 +1601,54 @@ class Bridge:
         g = self._cloud.session.get("guild") if self._cloud.logged else None
         return (g or {}).get("title") or (g or {}).get("name") or "Guild Tool"
 
+    _CRAFTS = None
+
+    def _craft_know(self):
+        """Onglet Craft du jeu : {n° de sort d'une recette de web/crafts.json : [persos qui la connaissent]}, relevés des
+        persos (jeu + partagés) comparés par n° de sort, objet fabriqué ou nom, comme knowersOf (web/craft.js)."""
+        try:
+            if Bridge._CRAFTS is None:
+                with open(os.path.join(BASE_DIR, "web", "crafts.json"), encoding="utf-8") as f:
+                    Bridge._CRAFTS = json.load(f)
+            crafts = Bridge._CRAFTS
+        except Exception:
+            return {}
+        gone, idx = self._char_gone(), {}
+        for n, info in self._all_chars().items():
+            if n in gone or str(n).startswith("~") or not isinstance(info, dict):
+                continue
+            recs = info.get("recipes") or {}
+            for lst in (recs.values() if isinstance(recs, dict) else []):
+                for x in (lst.values() if isinstance(lst, dict) else lst if isinstance(lst, list) else []):
+                    if not isinstance(x, dict):
+                        continue
+                    for k in ("s%s" % x["s"] if x.get("s") else None, "i%s" % x["id"] if x.get("id") else None,
+                              "n" + str(x["n"]).lower() if x.get("n") else None):
+                        if k:
+                            idx.setdefault(k, set()).add(n)
+        out = {}
+        for p in crafts.get("profs") or []:
+            for c in p.get("cats") or []:
+                for r in c.get("r") or []:
+                    who = set()
+                    for k in ("s%s" % r[3], "i%s" % r[4] if r[4] else None, "n" + str(r[1]).lower()):
+                        if k:
+                            who |= idx.get(k, set())
+                    if who:
+                        out[str(r[3])] = sorted(who)
+        return out
+
     def _all_chars(self):
         """Infos des persos (équipement, sets, talents, métiers) : celles reçues en jeu, complétées par celles partagées
         sur le serveur de guilde (la plus récente gagne)."""
         out = dict(self._sv.get("chars") or {}) if isinstance(self._sv.get("chars"), dict) else {}
+        # persos des joueurs sans l'appli relayés par la guilde (jamais au-dessus d'un perso partagé par son joueur)
+        owned = self._data.get("cloudChars") or {}
+        for n, r in (self._data.get("relayChars") or {}).items():
+            d = (r or {}).get("d") or {}
+            cur = out.get(n) or {}
+            if n not in owned and isinstance(d, dict) and int(d.get("gearT") or 0) >= int(cur.get("gearT") or 0):
+                out[n] = {**cur, **d}
         for n, c in (self._data.get("cloudChars") or {}).items():
             d = c.get("data") or {}
             cur = out.get(n) or {}
@@ -2197,6 +2425,24 @@ class Bridge:
         for n, c in (self._data.get("cloudChars") or {}).items():
             d = c.get("data") or {}
             out[n] = {"id": c.get("discord_id"), "name": names.get(c.get("discord_id"), ""), "c": d.get("c"), "l": d.get("l")}
+        # joueurs sans l'appli : pseudo annoncé en jeu -> son compte Discord (annuaire du serveur)
+        dr, relay = self._discord_dir(), self._data.get("relayChars") or {}
+        ro = self._sv.get("roster") if isinstance(self._sv.get("roster"), dict) else {}
+        for n, u in self._game_tags().items():
+            e = dr.get(u) or {}
+            if n not in out and e.get("id"):
+                r, g = relay.get(n) or {}, ro.get(n) or {}
+                out[n] = {"id": e["id"], "name": e.get("n") or u, "c": r.get("c") or g.get("c"), "l": r.get("l") or g.get("l"), "relay": True}
+        # pseudo choisi par un officier : son compte Discord (annuaire) ; retiré : plus de propriétaire
+        for n, u in self._tag_edits().items():
+            e = dr.get(u) or {}
+            if not u:
+                out.pop(n, None)
+            elif e.get("id"):
+                r, g = relay.get(n) or {}, ro.get(n) or {}
+                o = out.get(n) or {}
+                out[n] = {"id": e["id"], "name": e.get("n") or u, "c": o.get("c") or r.get("c") or g.get("c"),
+                          "l": o.get("l") or r.get("l") or g.get("l"), "relay": True}
         me = (self._cloud.session.get("user") or {}) if self._cloud.logged else {}
         for c in self._my_chars():
             if not c.get("hidden"):
@@ -2214,9 +2460,9 @@ class Bridge:
     def _char_gone(self):
         """Persos retirés (liste « chardel ») et pas repartagés depuis ; jamais les miens (je les vois toujours)."""
         mine = {c["name"] for c in self._my_chars()}
-        cc = self._data.get("cloudChars") or {}
+        cc, rc = self._data.get("cloudChars") or {}, self._data.get("relayChars") or {}
         return {n: True for n, t in (self._data.get("charDel") or {}).items()
-                if n not in mine and int(t or 0) >= int((cc.get(n) or {}).get("t") or 0)}
+                if n not in mine and int(t or 0) >= max(int((cc.get(n) or {}).get("t") or 0), int((rc.get(n) or {}).get("t") or 0))}
 
     def _process_queue(self):
         """Réactions faites en jeu (GuildToolDB.rhQueue) : chacune exécutée une seule fois."""
@@ -2324,6 +2570,164 @@ class Bridge:
             _save(CONFIG_PATH, self._config)
             return True
 
+    def _my_tag(self):
+        """Pseudo Discord unique du compte connecté (minuscules), None sans connexion."""
+        u = (self._cloud.session.get("user") or {}) if self._cloud.logged else {}
+        return str(u.get("username") or "").lower() or None
+
+    def _discord_dir(self):
+        """Annuaire du serveur Discord pour l'addon : {pseudo unique: {n: nom sur le serveur, id, r / rc: rôle montré
+        dans Members (Officier, Titulaire, La Relève) et sa couleur, a: admin, o: officier, own: propriétaire}}.
+        Les pseudos des admins / officiers ne peuvent pas être pris en jeu par un joueur sans l'appli."""
+        dm = self._data.get("discordMembers") or {}
+        members = self._data.get("cloudMembers") or []
+        off_role = (self._cloud.session.get("guild") or {}).get("officer_role")
+        key = (dm.get("guild"), dm.get("t"), len(dm.get("players") or []), off_role, self._cloud.guild_id,
+               tuple(sorted((str(m.get("discord_id") or ""), bool(m.get("admin")), bool(m.get("officer"))) for m in members)))
+        cache = getattr(self, "_dir_cache", None)
+        if cache and cache[0] == key:
+            return cache[1]
+        out = {}
+        if dm.get("guild") and dm.get("guild") == self._cloud.guild_id:
+            roles = {r.get("id"): r for r in dm.get("roles") or [] if isinstance(r, dict)}
+            reg = {str(m.get("discord_id")): m for m in members}
+            for p in dm.get("players") or []:
+                if not isinstance(p, dict) or not p.get("username"):
+                    continue
+                pid = str(p.get("id") or "")
+                e, rank, best = {"n": p.get("name") or p["username"], "id": pid}, 9, None
+                for rid in p.get("roles") or []:
+                    r = roles.get(rid)
+                    k = _role_key(r.get("name")) if r else ""
+                    if k in DISCORD_ROLES and DISCORD_ROLES.index(k) < rank:
+                        rank, best = DISCORD_ROLES.index(k), r
+                    if k.startswith("offic") or k in ("admin", "administrateur", "administrator") or (off_role and rid == off_role):
+                        e["o"] = True
+                if best:
+                    e["r"] = best.get("name")
+                    if best.get("color"):
+                        e["rc"] = "%06x" % int(best["color"])
+                m = reg.get(pid) or {}
+                if m.get("admin"):
+                    e["a"] = True
+                if m.get("officer"):
+                    e["o"] = True
+                if dm.get("ownerId") and pid == str(dm["ownerId"]):
+                    e["own"] = e["a"] = True
+                out[str(p["username"]).lower()] = e
+        self._dir_cache = (key, out)
+        return out
+
+    def _game_tags(self):
+        """Pseudos Discord annoncés en jeu par les joueurs sans l'appli (fenêtre de l'addon, partagés par les messages
+        de l'addon, relayés par le serveur) : {perso: pseudo}, le plus récent gagne ; celui d'un admin / officier
+        seulement pour un perso au grade de guilde d'officier."""
+        out, when = {}, {}
+
+        def add(n, u, t):
+            if isinstance(u, str) and u.strip() and int(t or 0) >= when.get(n, -1):
+                out[n], when[n] = u.strip().lower(), int(t or 0)
+        for n, r in (self._data.get("relayChars") or {}).items():
+            if isinstance(r, dict):
+                add(n, r.get("u"), r.get("ut") or r.get("t"))
+        sv = self._sv.get("tags") if isinstance(self._sv.get("tags"), dict) else {}
+        for n, e in sv.items():
+            if isinstance(e, dict):
+                add(n, e.get("u"), e.get("t"))
+        # pseudo d'officier / admin : seulement pour un perso au grade de guilde d'officier (roster de l'addon : rk)
+        boss = {u for u, e in self._discord_dir().items() if e.get("a") or e.get("o")}
+        ro = self._sv.get("roster") if isinstance(self._sv.get("roster"), dict) else {}
+        return {n: u for n, u in out.items() if u not in boss or (ro.get(n) or {}).get("rk")}
+
+    def _merge_game_picks(self):
+        """Spés / Main choisies en jeu (Members de l'addon : les miennes, celles reçues des autres joueurs) plus
+        récentes que celles de l'appli : prises. Celles que je peux partager (officier, mes persos, hors guilde)
+        partent comme si elles étaient choisies ici ; les autres (joueurs sans l'appli) avec leur perso relayé."""
+        sv = self._sv.get("specPicks")
+        if not isinstance(sv, dict):
+            return
+        cl = self._cloud
+        mine = {c["name"] for c in self._my_chars()}
+        cur, changed = self._spec_picks(), False
+        for n, p in sv.items():
+            if not isinstance(p, dict) or int(p.get("t") or 0) <= int((cur.get(n) or {}).get("t") or 0):
+                continue
+            p = {k: v for k, v in p.items() if k in ("m", "o", "mn", "t") and v not in (None, "", 0)}
+            if not (cl.logged and cl.guild_id) or cl.officer or n in mine:
+                self._data.setdefault("specPicks", {})[n] = p
+            else:
+                self._data.setdefault("gamePicks", {})[n] = p
+            changed = True
+        if changed:
+            _save(DATA_PATH, self._data)
+
+    def _merge_recipe_cats(self):
+        """Catégories du jeu des recettes de chaque métier (addon : GuildToolDB.recipeCats, relevé à l'ouverture du
+        métier) : {métier: {t, r: {recette: [catégorie, sous-catégorie…]}, o: {catégorie: ordre}}}, le plus récent
+        gagne ; partagées avec la guilde (doc « rcats_<métier> », officiers)."""
+        sv = self._sv.get("recipeCats")
+        if not isinstance(sv, dict):
+            return
+        cur, changed = self._data.setdefault("recipeCats", {}), False
+        for prof, v in sv.items():
+            if not isinstance(v, dict) or int(v.get("t") or 0) <= int((cur.get(prof) or {}).get("t") or 0):
+                continue
+            r = v.get("r") if isinstance(v.get("r"), dict) else {}
+            cur[prof] = {"t": int(v["t"]), "r": {str(k): [str(x) for x in _as_list(p)] for k, p in r.items()},
+                         "o": {str(k): x for k, x in (v.get("o") or {}).items()} if isinstance(v.get("o"), dict) else {}}
+            changed = True
+        if changed:
+            _save(DATA_PATH, self._data)
+
+    def _sync_relay(self, marks):
+        """Persos des joueurs sans l'appli reçus en jeu (messages de l'addon, gardés dans mes SavedVariables) :
+        envoyés au serveur (route « relay », doc « rc_<perso> ») pour que toute la guilde les voie ; seulement ceux
+        qui ont changé, jamais un perso partagé par son joueur ni un perso retiré de la base depuis."""
+        cl = self._cloud
+        sv_chars = self._sv.get("chars") if isinstance(self._sv.get("chars"), dict) else {}
+        if not (cl.logged and cl.guild_id and sv_chars):
+            return 0
+        owned = set(self._data.get("cloudChars") or {}) | {c["name"] for c in self._my_chars()}
+        roster = self._sv.get("roster") if isinstance(self._sv.get("roster"), dict) else {}
+        dels, tags, picks = self._data.get("charDel") or {}, self._game_tags(), self._spec_picks()
+        relayed, sigs = self._data.get("relayChars") or {}, marks.setdefault("relaySig", {})
+        out = {}
+        for n, d in sv_chars.items():
+            if n in owned or n not in roster or not isinstance(d, dict):
+                continue
+            ts = max([int(v) for k, v in d.items() if k.endswith("T") and isinstance(v, (int, float))] + [0])
+            if not ts or int(dels.get(n) or 0) >= ts:
+                continue
+            r = roster.get(n) or {}
+            item = {"d": {k: v for k, v in d.items() if k != "gearTip"}, "c": r.get("c"), "l": r.get("l"), "t": ts}
+            if tags.get(n):
+                item["u"] = tags[n]
+            sp = picks.get(n)
+            if isinstance(sp, dict) and int(sp.get("t") or 0):
+                item["sp"] = sp
+                item["t"] = max(ts, int(sp["t"]))
+            if int((relayed.get(n) or {}).get("t") or 0) >= item["t"]:
+                continue
+            sig = _signature(item)
+            if sigs.get(n) != sig:
+                out[n] = (item, sig)
+        sent, names = 0, sorted(out)
+        for i in range(0, len(names), 30):
+            batch = {n: out[n][0] for n in names[i:i + 30]}
+            try:
+                r = cl.api("relay", guildId=cl.guild_id, chars=batch)
+            except cloud.CloudError as e:          # fonction serveur pas encore redéployée (« Unknown route »)
+                host_log("relay: error", e)
+                return sent
+            for n in batch:
+                sigs[n] = out[n][1]
+            saved = r.get("saved") or []
+            sent += len(saved)
+            # ce qui est parti au serveur, et ce qu'il a refusé (perso partagé par son joueur, plus ancien, trop gros)
+            host_log("relay: saved %s%s" % (", ".join(saved) or "none",
+                     "" if len(saved) == len(batch) else " · refused by the server: " + ", ".join(n for n in batch if n not in saved)))
+        return sent
+
     def _auto_tags(self):
         """Liaison automatique : perso partagé par un joueur connecté -> son pseudo Discord."""
         users = {m["discord_id"]: (m.get("username") or "").lower() for m in self._data.get("cloudMembers") or []}
@@ -2363,6 +2767,12 @@ class Bridge:
         # spés d'un perso choisies dans Members (officier : un doc par perso ; propriétaire : avec son perso partagé)
         for name, sp in (self._data.get("specPicks") or {}).items():
             docs["spec_" + name] = (int(sp.get("t") or 0), {k: v for k, v in sp.items() if k != "t"})
+        # pseudo Discord d'un perso choisi par un officier (Members), un doc par perso
+        for name, e in (self._data.get("tagEdits") or {}).items():
+            docs["tag_" + name] = (int(e.get("t") or 0), {"u": e.get("u") or ""})
+        # catégories du jeu des recettes (onglet Craft), un doc par métier
+        for prof, v in (self._data.get("recipeCats") or {}).items():
+            docs["rcats_" + prof] = (int(v.get("t") or 0), {k: x for k, x in v.items() if k != "t"})
         # report Warcraft Logs choisi par un officier pour un event (un doc par event)
         for eid, p in (self._data.get("wclPicks") or {}).items():
             docs["wcl_" + eid] = (int(p.get("t") or 0), {"code": p.get("code") or ""})
@@ -2384,8 +2794,9 @@ class Bridge:
         self._push_absences(marks)
         # 2. images : seulement celles dont la date a changé
         stats["files"] += self._sync_files(marks)
-        # 3. persos : les miens (sauf cachés) partagés, ceux des autres reçus
+        # 3. persos : les miens (sauf cachés) partagés, ceux des autres reçus ; ceux des joueurs sans l'appli relayés
         self._sync_chars(marks)
+        self._sync_relay(marks)
         # demandes de droits d'officier faites en jeu pas encore envoyées (exe fermé ou hors ligne à leur écriture)
         self._process_grants()
         self._data["cloudMembers"] = cl.members()
@@ -2417,6 +2828,7 @@ class Bridge:
             if full:
                 self._push_absences(marks)
                 got = self._sync_chars(marks)
+                self._sync_relay(marks)
                 # officiers : notes des autres joueurs prises en compte dans les compos sans attendre un Sync
                 if cl.officer:
                     pairs = self._fetch_social_pairs()
@@ -2536,6 +2948,15 @@ class Bridge:
                     self._data.setdefault("specPicks", {})[doc_id[5:]] = {**(value or {}), "t": t}
             elif doc_id.startswith("wcl_"):
                 self._data.setdefault("wclPicks", {})[doc_id[4:]] = {"code": (value or {}).get("code") or "", "t": t}
+            elif doc_id.startswith("tag_"):
+                cur = (self._data.get("tagEdits") or {}).get(doc_id[4:]) or {}
+                if t >= int(cur.get("t") or 0):
+                    self._data.setdefault("tagEdits", {})[doc_id[4:]] = {"u": str((value or {}).get("u") or ""), "t": t}
+            elif doc_id.startswith("rcats_"):
+                self._data.setdefault("recipeCats", {})[doc_id[6:]] = {**(value or {}), "t": t}
+            elif doc_id.startswith("rc_"):
+                # perso d'un joueur sans l'appli, relayé par un membre qui l'a reçu en jeu (date de ses infos : « t »)
+                self._data.setdefault("relayChars", {})[doc_id[3:]] = {**(value or {}), "t": int((value or {}).get("t") or t)}
             elif doc_id.startswith("online_"):
                 # un autre joueur ouvre l'appli : je renvoie mon signal pour qu'il me compte aussi
                 uid, online = doc_id[7:], self._data.setdefault("online", {})
@@ -2961,10 +3382,14 @@ class Bridge:
         """Spés choisies dans Members : {perso: {"m": principale, "o": secondaire, "t": date}} ; la plus récente entre
         celle d'ici / d'un officier (doc « spec_<perso> ») et celle partagée par le propriétaire avec son perso."""
         out = {n: dict(p) for n, p in (self._data.get("specPicks") or {}).items() if isinstance(p, dict)}
-        for n, c in (self._data.get("cloudChars") or {}).items():
-            sp = (c.get("data") or {}).get("sp")
-            if isinstance(sp, dict) and int(sp.get("t") or 0) > int((out.get(n) or {}).get("t") or 0):
-                out[n] = dict(sp)
+        # + persos partagés par leur joueur, choix faits en jeu pour un joueur sans l'appli (ici, ou relayés)
+        srcs = [((n, (c.get("data") or {}).get("sp")) for n, c in (self._data.get("cloudChars") or {}).items()),
+                (self._data.get("gamePicks") or {}).items(),
+                ((n, (r or {}).get("sp")) for n, r in (self._data.get("relayChars") or {}).items())]
+        for src in srcs:
+            for n, sp in src:
+                if isinstance(sp, dict) and int(sp.get("t") or 0) > int((out.get(n) or {}).get("t") or 0):
+                    out[n] = dict(sp)
         return out
 
     def _char_player(self, name):
@@ -2974,6 +3399,36 @@ class Bridge:
             return "id:" + str(o["id"])
         tag = (self.roster().get(name) or {}).get("tag")
         return "tag:" + str(tag).lower() if tag else None
+
+    def set_char_tag(self, name, tag):
+        """(officier) Pseudo Discord d'un perso choisi à la main dans Members : prioritaire sur tout le reste (perso
+        partagé, pseudo annoncé en jeu) ; "" = plus de pseudo. Partagé avec la guilde (doc « tag_<perso> »)."""
+        cl = self._cloud
+        if cl.logged and cl.guild_id and not cl.officer:
+            return {"ok": False, "error": "Only the officers can change the Discord account of a character."}
+        tag = str(tag or "").strip().lower().lstrip("@")
+        if tag and not re.match(r"^[a-z0-9_.]{2,32}$", tag):
+            return {"ok": False, "error": "A Discord username has 2 to 32 characters: letters, numbers, _ and ."}
+        with self._lock:
+            self._data.setdefault("tagEdits", {})[str(name)] = {"u": tag, "t": remote.now()}
+            _save(DATA_PATH, self._data)
+            self._safe_write()
+        self.live(True)
+        return {"ok": True}
+
+    def _tag_edits(self):
+        """Pseudos choisis par un officier : {perso: pseudo} ("" = retiré)."""
+        return {n: str(e.get("u") or "") for n, e in (self._data.get("tagEdits") or {}).items() if isinstance(e, dict)}
+
+    def _all_tags(self):
+        """Pseudo Discord de chaque perso : annoncé en jeu < perso partagé par un joueur connecté < choisi par un officier."""
+        out = {**self._game_tags(), **self._auto_tags()}
+        for n, u in self._tag_edits().items():
+            if u:
+                out[n] = u
+            else:
+                out.pop(n, None)
+        return out
 
     def set_spec_pick(self, name, slot, spec):
         """Spé principale (slot « m ») ou secondaire (« o ») d'un perso, None = celle des talents ; « mn » : 1 = Main,
@@ -3038,16 +3493,30 @@ class Bridge:
         a = self._config.setdefault("appearance", dict(DEFAULT_CONFIG["appearance"]))
         for k, v in DEFAULT_CONFIG["appearance"].items():
             a.setdefault(k, v)
+        # 2.36.5 : la barre du haut a son propre réglage (Header) ; une seule fois, il reprend l'ancien réglage qui la
+        # réglait (List/Tab = tabsAlpha / listGlass), en général et par onglet : rien ne change à l'écran
+        if not a.get("hdrMig"):
+            a.setdefault("hdrAlpha", a.get("tabsAlpha", 1))
+            a.setdefault("hdrGlass", a.get("listGlass", 0))
+            for vals in (a.get("tabs") or {}).values():
+                if isinstance(vals, dict):
+                    if "tabsAlpha" in vals:
+                        vals.setdefault("hdrAlpha", vals["tabsAlpha"])
+                    if "listGlass" in vals:
+                        vals.setdefault("hdrGlass", vals["listGlass"])
+            a["hdrMig"] = 1
+            _save(CONFIG_PATH, self._config)
         sv = self._sv.get("appearance") if isinstance(self._sv.get("appearance"), dict) else None
         if sv and int(sv.get("t") or 0) > int(a.get("t") or 0):
             for k in ("compAlpha", "bgAlpha", "listGlass", "assignAlpha", "tabsAlpha", "talentBg", "charImgA", "detAlpha", "detBlur", "membersAlpha", "membersBlur",
-                      "charImgBlur", "lootAlpha", "lootBlur", "buffInt", "buffIconInt"):
+                      "charImgBlur", "lootAlpha", "lootBlur", "buffInt", "buffIconInt", "hdrAlpha", "hdrGlass", "bgBlur",
+                      "phRaidA", "phRaidB", "phBossA", "phBossB"):
                 if sv.get(k) is not None:
                     a[k] = float(sv[k])
             for k, lo, hi in BUFF_PX:
                 if sv.get(k) is not None:
                     a[k] = max(lo, min(hi, int(sv[k])))
-            for k in ("lockA", "lockB", "base", "lang", "hl", "hl2"):
+            for k in ("lockA", "lockB", "base", "lang", "hl", "hl2", "memRowA", "memRowB", "memHead"):
                 if isinstance(sv.get(k), str):
                     a[k] = sv[k]
             if sv.get("hlGrad") is not None:
@@ -3078,13 +3547,14 @@ class Bridge:
         with self._lock:
             a = self._appearance()
             for k in ("compAlpha", "bgAlpha", "listGlass", "assignAlpha", "tabsAlpha", "talentBg", "charImgA", "detAlpha", "detBlur", "membersAlpha", "membersBlur",
-                      "charImgBlur", "lootAlpha", "lootBlur", "buffInt", "buffIconInt"):
+                      "charImgBlur", "lootAlpha", "lootBlur", "buffInt", "buffIconInt", "hdrAlpha", "hdrGlass", "bgBlur",
+                      "phRaidA", "phRaidB", "phBossA", "phBossB"):
                 if k in values:
                     a[k] = max(0.0, min(1.0, float(values[k])))
             for k, lo, hi in BUFF_PX:
                 if k in values:
                     a[k] = max(lo, min(hi, int(values[k])))
-            for k in ("lockA", "lockB", "base", "hl", "hl2"):
+            for k in ("lockA", "lockB", "base", "hl", "hl2", "memRowA", "memRowB", "memHead"):
                 if isinstance(values.get(k), str) and re.match(r"^#[0-9a-fA-F]{6}$", values[k]):
                     a[k] = values[k].lower()
             if values.get("lang") in ("en", "fr"):
@@ -3106,19 +3576,59 @@ class Bridge:
             return a
 
     def _absences(self):
-        """Jours d'absence (« AAAAMMJJ ») ; ceux saisis en jeu gagnent s'ils sont plus récents."""
+        """Jours d'absence (« AAAAMMJJ ») ; ceux saisis en jeu gagnent s'ils sont plus récents. Jours de la semaine
+        absents par défaut (absWeekdays, lundi = 0) : leurs jours sont ajoutés au-delà de absWdUntil (dernier jour déjà
+        ajouté : un jour retiré à la main avant lui n'est jamais remis)."""
         sv = self._sv.get("absences")
         if isinstance(sv, dict) and int(self._sv.get("absT") or 0) > int(self._data.get("absT") or 0):
             self._data["absences"] = sorted(str(k) for k, v in sv.items() if v)
             self._data["absT"] = int(self._sv["absT"])
+            wd = self._sv.get("absWeekdays")
+            self._data["absWeekdays"] = sorted(int(k) for k, v in (wd.items() if isinstance(wd, dict) else []) if v and str(k).isdigit() and 0 <= int(k) <= 6)
+            if self._sv.get("absWdUntil"):
+                self._data["absWdUntil"] = int(self._sv["absWdUntil"])
             _save(DATA_PATH, self._data)
+        self._extend_weekdays()
         return self._data.get("absences", [])
 
-    def save_absences(self, days):
+    def _extend_weekdays(self):
+        """Jours de la semaine absents par défaut : jours suivants ajoutés jusqu'à 400 jours devant (calendrier)."""
+        wds = set(self._data.get("absWeekdays") or [])
+        if not wds:
+            return
+        today = datetime.date.today()
+        end = today + datetime.timedelta(days=400)
+        until = self._data.get("absWdUntil")
+        try:
+            d = datetime.datetime.strptime(str(until), "%Y%m%d").date() + datetime.timedelta(days=1) if until else today
+        except ValueError:
+            d = today
+        d = max(d, today)
+        if d > end:
+            return
+        days = set(self._data.get("absences") or [])
+        n0 = len(days)
+        while d <= end:
+            if d.weekday() in wds:
+                days.add(d.strftime("%Y%m%d"))
+            d += datetime.timedelta(days=1)
+        self._data["absences"] = sorted(days)
+        self._data["absWdUntil"] = int(end.strftime("%Y%m%d"))
+        if len(days) != n0:
+            self._data["absT"] = remote.now()
+            threading.Thread(target=self._push_absences, daemon=True).start()
+        _save(DATA_PATH, self._data)
+
+    def save_absences(self, days, weekdays=None, until=None):
+        """weekdays : jours de la semaine absents par défaut (lundi = 0) ; until : dernier jour déjà ajouté pour eux."""
         with self._lock:
             before = set(self._data.get("absences") or [])
             self._data["absences"] = sorted({str(d) for d in days if re.match(r"^\d{8}$", str(d))})
             self._data["absT"] = remote.now()
+            if weekdays is not None:
+                self._data["absWeekdays"] = sorted({int(w) for w in weekdays if str(w).isdigit() and 0 <= int(w) <= 6})
+                if until and re.match(r"^\d{8}$", str(until)):
+                    self._data["absWdUntil"] = int(until)
             _save(DATA_PATH, self._data)
             self._safe_write()
             added = set(self._data["absences"]) - before
@@ -3209,7 +3719,7 @@ class Bridge:
         """Choix du dossier de la version du jeu (celui qui contient WTF et Interface, ex. _classic_beta_). Dossier
         parent choisi (World of Warcraft) : la version qui contient déjà Guild Tool, sinon la seule version trouvée."""
         mode = webview.FileDialog.FOLDER if hasattr(webview, "FileDialog") else webview.FOLDER_DIALOG
-        paths = webview.windows[0].create_file_dialog(mode, directory=self._config.get("wowPath") or "")
+        paths = self._win().create_file_dialog(mode, directory=self._config.get("wowPath") or "")
         if not paths:
             return {"ok": True, "path": None}
         p = paths[0] if isinstance(paths, (list, tuple)) else paths
@@ -3233,7 +3743,7 @@ class Bridge:
         from PIL import Image
         import io
         mode = webview.FileDialog.OPEN if hasattr(webview, "FileDialog") else webview.OPEN_DIALOG
-        paths = webview.windows[0].create_file_dialog(
+        paths = self._win().create_file_dialog(
             mode, file_types=("Images (*.png;*.jpg;*.jpeg;*.webp;*.bmp)",))
         if not paths:
             return None
@@ -3770,11 +4280,26 @@ class Bridge:
         return True
 
     # ------------------------------------------------------------ fenêtre sans cadre
+    def _win(self):
+        return self._window or webview.windows[0]
+
+    def reload_from_disk(self):
+        """Exe unique : fenêtre de l'appli remontrée après avoir été cachée (la synchro de fond a pu tout changer
+        entre-temps) : réglages, données, session Discord et SavedVariables relus."""
+        with self._lock:
+            self._config = _load(CONFIG_PATH, DEFAULT_CONFIG)
+            self._data = _load(DATA_PATH, DEFAULT_DATA)
+            self._cloud = cloud.Cloud(APP_DIR, BASE_DIR)
+            self._social_pairs = {}
+            self._sv_mtime = 0
+            self._closing = False
+            self._read_sv()
+
     def win_minimize(self):
-        webview.windows[0].minimize()
+        self._win().minimize()
 
     def win_toggle_max(self):
-        w = webview.windows[0]
+        w = self._win()
         if getattr(self, "_maximized", False):
             w.restore()
             self._maximized = False
@@ -3784,9 +4309,20 @@ class Bridge:
         return self._maximized
 
     def win_close(self):
-        # signal de départ (« X Online » des autres), puis fermeture
+        # signal de départ (« X Online » des autres), puis fermeture ; exe unique : la fenêtre est seulement cachée
+        # (l'appli continue près de l'horloge, la synchro de fond reprend)
         self._presence(out=True)
-        webview.windows[0].destroy()
+        if self._host:
+            self._host.hide_app()
+        else:
+            self._win().destroy()
+
+    def app_closed(self):
+        """Appli (ou GuildTool Sync) fermée : Import.lua dit à l'addon qu'elle ne tourne plus (« app.on » faux), relu
+        au prochain /reload ou à la prochaine connexion."""
+        self._closing = True
+        with self._lock:
+            self._safe_write()
 
     def online(self):
         return self._online()
@@ -3795,15 +4331,15 @@ class Bridge:
     # ------------------------------------------------------------ mise à jour automatique de l'addon
     def _addon_version(self, folder):
         try:
-            with open(os.path.join(folder, "GuildTool.toc"), encoding="utf-8", errors="replace") as f:
+            with open(os.path.join(folder, os.path.basename(folder.rstrip("\\/")) + ".toc"), encoding="utf-8", errors="replace") as f:
                 m = re.search(r"^## Version:\s*(\S+)", f.read(), re.M)
             return m.group(1) if m else None
         except OSError:
             return None
 
     def update_addon(self):
-        """Addon au numéro de l'exe : si celui installé est plus ancien (ou absent), installe GuildTool.zip de la
-        release GitHub vAPP_VERSION (même version que l'exe). Import.lua et les images écrites par l'exe ne sont pas
+        """Addons au numéro de l'exe : ceux installés plus anciens (ou absents) sont pris dans GuildTool_ADDON.zip (les 3
+        addons dans un seul zip, depuis la 2.36.2) de la release GitHub vAPP_VERSION (même version que l'exe). Import.lua et les images écrites par l'exe ne sont pas
         touchés (le zip ne les remplace pas), le .toc est écrit en dernier (= version marquée seulement si tout est
         copié). Dossier de développement (.git) ou exe non compilé : rien."""
         if not getattr(sys, "frozen", False):
@@ -3814,18 +4350,36 @@ class Bridge:
         # dossier du jeu inconnu : la fenêtre « Install the addon » demande où il est ; dossier de développement : rien
         if not self._is_wow_dir(wow) or os.path.exists(os.path.join(folder, ".git")):
             return {"ok": True, "skip": "folder"}
+        # addons à part : l'addon léger s'il est installé ; /tlc s'il est installé, ou avec l'addon complet (/tlc en
+        # faisait partie jusqu'à la 2.35.0) ; l'addon complet seulement s'il est installé ou si rien ne l'est
+        data, lc = os.path.join(addons, DATA_ADDON), os.path.join(addons, LC_ADDON)
+        full = os.path.isdir(folder) or not (os.path.isdir(data) or os.path.isdir(lc))
+        r, blob = {"ok": True}, {}
+        for name, path, want in ((DATA_ADDON, data, os.path.isdir(data)), (LC_ADDON, lc, os.path.isdir(lc) or full),
+                                 ("GuildTool", folder, full)):
+            if want:
+                r = self._install_addon(name, path, blob)
+                if not r.get("ok"):
+                    return r
+        return r
+
+    def _install_addon(self, name, folder, blob=None):
+        """Addon <name> au numéro de l'exe (son dossier dans GuildTool_ADDON.zip de la release), s'il est plus ancien
+        ou absent. blob : zip déjà téléchargé pour un autre addon (une seule fois par mise à jour)."""
         cur = self._addon_version(folder)
         if cur and _version_tuple(cur) >= _version_tuple(APP_VERSION):
             return {"ok": True, "current": cur}
         try:
-            req = urllib.request.Request(ADDON_ZIP_URL % APP_VERSION, headers={"User-Agent": "GuildTool/" + APP_VERSION})
-            with urllib.request.urlopen(req, timeout=120) as r:
-                data = r.read()
-            z = zipfile.ZipFile(io.BytesIO(data))
+            blob = {} if blob is None else blob
+            if "zip" not in blob:
+                req = urllib.request.Request(ADDON_ZIP_URL % (APP_VERSION, ADDON_ZIP), headers={"User-Agent": "GuildTool/" + APP_VERSION})
+                with urllib.request.urlopen(req, timeout=180) as r:
+                    blob["zip"] = r.read()
+            z = zipfile.ZipFile(io.BytesIO(blob["zip"]))
             root = os.path.realpath(folder)
             files, toc = [], None
             for info in z.infolist():
-                rel = info.filename[len("GuildTool/"):] if info.filename.startswith("GuildTool/") else None
+                rel = info.filename[len(name) + 1:] if info.filename.startswith(name + "/") else None
                 if not rel or info.is_dir():
                     continue
                 dest = os.path.realpath(os.path.join(folder, *rel.split("/")))
@@ -3833,12 +4387,12 @@ class Bridge:
                     continue
                 if rel == "Import.lua" and os.path.exists(dest):
                     continue
-                if rel == "GuildTool.toc":
+                if rel == name + ".toc":
                     toc = (info, dest)
                 else:
                     files.append((info, dest))
             if not toc:
-                raise RuntimeError("GuildTool.toc missing from the archive")
+                raise RuntimeError(name + ".toc missing from the archive")
             for info, dest in files + [toc]:
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 with open(dest + ".gtnew", "wb") as f:
@@ -3920,11 +4474,95 @@ class Bridge:
         self._config[self.UPDATE_KEY] = {"version": up["version"], "t": time.time()}
         _save(CONFIG_PATH, self._config)
         self._presence(out=True)
-        threading.Timer(0.5, lambda: webview.windows[0].destroy()).start()
+        # exe unique : tout fermer (icône, fenêtres) pour que le script remplace l'exe
+        threading.Timer(0.5, self._host.quit if self._host else (lambda: self._win().destroy())).start()
         return {"ok": True}
 
     def win_resize(self, width, height):
-        webview.windows[0].resize(max(1200, int(width)), max(760, int(height)))
+        z = float(getattr(self, "_zoom", 1) or 1)
+        self._win().resize(max(int(1200 * z), int(width)), max(int(760 * z), int(height)))
+
+    def win_drag(self):
+        """Déplacement de la fenêtre (barre du haut) suivi par l'exe : position réelle du curseur (GetCursorPos) tant que
+        le bouton est enfoncé. Remplace celui de pywebview, qui mélangeait les coordonnées de la page (zoomées : échelle
+        de l'appli) et celles de l'écran -> décalage au premier mouvement quand l'échelle n'était pas 1."""
+        form = getattr(self._win(), "native", None)
+        if form is None or getattr(self, "_dragging", False) or getattr(self, "_maximized", False):
+            return False
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.windll.user32
+        box = []
+        try:
+            from System import Func, Type
+            form.Invoke(Func[Type](lambda: box.append(int(form.Handle.ToInt64()))))
+        except Exception as e:
+            host_log("drag:", e)
+            return False
+        hwnd = wintypes.HWND(box[0])
+        start, rect = wintypes.POINT(), wintypes.RECT()
+        u32.GetCursorPos(ctypes.byref(start))
+        u32.GetWindowRect(hwnd, ctypes.byref(rect))
+        vk = 0x02 if u32.GetSystemMetrics(23) else 0x01          # SM_SWAPBUTTON : bouton gauche « logique »
+        self._dragging = True
+
+        def run():
+            try:
+                pt = wintypes.POINT()
+                last = (start.x, start.y)
+                while u32.GetAsyncKeyState(vk) & 0x8000:
+                    u32.GetCursorPos(ctypes.byref(pt))
+                    if (pt.x, pt.y) != last:
+                        last = (pt.x, pt.y)
+                        # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+                        u32.SetWindowPos(hwnd, None, rect.left + pt.x - start.x, rect.top + pt.y - start.y, 0, 0, 0x0001 | 0x0004 | 0x0010)
+                    time.sleep(0.008)
+            finally:
+                self._dragging = False
+        threading.Thread(target=run, daemon=True).start()
+        return True
+
+    # échelle de l'appli (Ctrl + molette, comme la fenêtre de l'addon en jeu) : 0,8 à 1,6
+    ZOOM_MIN, ZOOM_MAX = 0.8, 1.6
+
+    def win_zoom(self, scale=None):
+        """Échelle de l'appli : zoom de la page (WebView2, ZoomFactor) ET taille de la fenêtre dans la même proportion
+        (la mise en page reste la même, en plus grand) ; taille minimum de la fenêtre à l'échelle. scale = None :
+        celle enregistrée (ouverture de la fenêtre). Rend l'échelle appliquée."""
+        if scale is None:
+            scale = self._config.get("uiScale") or 1
+        scale = round(max(self.ZOOM_MIN, min(self.ZOOM_MAX, float(scale))), 2)
+        if self._config.get("uiScale") != scale:
+            with self._lock:
+                self._config["uiScale"] = scale
+                _save(CONFIG_PATH, self._config)
+        form = getattr(self._win(), "native", None)
+        if form is None or not hasattr(form, "webview"):
+            return scale
+
+        def apply():
+            from System.Drawing import Size
+            import System.Windows.Forms as WinForms
+            cur = float(form.webview.ZoomFactor or 1)
+            dpi = float(getattr(form, "_scale", 1) or 1)
+            area = WinForms.Screen.FromControl(form).WorkingArea
+            # taille minimum à l'échelle (jamais plus grande que l'écran)
+            form.MinimumSize = Size(min(int(1200 * scale * dpi), area.Width), min(int(760 * scale * dpi), area.Height))
+            if abs(cur - scale) > 0.001 and form.WindowState == WinForms.FormWindowState.Normal:
+                r = scale / cur
+                form.Size = Size(min(int(form.Width * r), area.Width), min(int(form.Height * r), area.Height))
+            form.webview.ZoomFactor = scale
+
+        try:
+            from System import Func, Type
+            if form.InvokeRequired:
+                form.Invoke(Func[Type](apply))
+            else:
+                apply()
+            self._zoom = scale
+        except Exception as e:                    # pas de WebView2 (autre moteur) : échelle non appliquée
+            host_log("zoom:", e)
+        return scale
 
     def save_config(self, cfg):
         with self._lock:
@@ -3996,8 +4634,11 @@ def main():
     # à l'adresse de la page, donc au port 42001 (celui de pywebview par défaut) ; port déjà pris par un autre
     # programme (ancien GuildTool Sync…) : sous Windows le serveur s'y lierait quand même et ne recevrait rien
     # (page « 404 ») -> autre port, préférences du stockage perdues pour cette fois seulement
+    # addon : l'appli tourne (Import.lua « app ») dès son lancement, puis plus du tout à sa fermeture
+    bridge._safe_write()
     webview.start(http_server=True, http_port=free_port(42001), debug="--debug" in sys.argv, private_mode=False,
                   storage_path=os.path.join(APP_DIR, "webview"))
+    bridge.app_closed()
 
 
 if __name__ == "__main__":

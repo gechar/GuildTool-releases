@@ -19,6 +19,36 @@ async function loadCrafts() {
   CRAFTS.profs.forEach(p => craftCollapsed.add("p:" + p.n));
   renderCraft();
 }
+// Cooking : catégories du jeu (« Stamina Food », « Agility Food »… relevées par l'addon à l'ouverture du métier,
+// ST.recipeCats) à la place de celles de ProfDB, dans l'ordre de la fenêtre du métier ; recettes que le jeu n'a pas
+// classées : leur catégorie ProfDB, à la suite. Sans relevé : catégories de ProfDB.
+const GAME_CATS = new Set(["Cooking"]);
+const profCatsMemo = new Map();
+function profCats(p) {
+  const rc = (ST.recipeCats || {})[p.n];
+  if (!GAME_CATS.has(p.n) || !rc || !rc.r || !Object.keys(rc.r).length) return p.cats;
+  const m = profCatsMemo.get(p.n);
+  if (m && m.rc === rc) return m.cats;
+  // un seul niveau de tête commun à toutes les recettes (le métier lui-même) : niveau suivant
+  const paths = Object.values(rc.r).map(asList);
+  const lvl = new Set(paths.map(x => x[0])).size === 1 ? 1 : 0;
+  const by = new Map(), rest = [];
+  for (const c of p.cats) for (const r of c.r) {
+    const path = asList(rc.r[String(r[3])]);
+    const name = path.length ? (path[lvl] || path[path.length - 1]) : null;
+    if (name) { if (!by.has(name)) by.set(name, []); by.get(name).push(r); } else rest.push([c.n, r]);
+  }
+  const o = rc.o || {}, ord = n => (o[n] ?? 9999);
+  const cats = [...by.entries()].sort((a, b) => ord(a[0]) - ord(b[0]) || a[0].localeCompare(b[0]))
+    .map(([n, r]) => ({ n, r: r.sort((x, y) => x[0] - y[0] || String(x[1]).localeCompare(y[1])) }));
+  for (const [n, r] of rest) {
+    let c = cats.find(x => x.n === n && x.pdb);
+    if (!c) cats.push(c = { n, r: [], pdb: true });
+    c.r.push(r);
+  }
+  profCatsMemo.set(p.n, { rc, cats });
+  return cats;
+}
 const searching = () => !!(CF.name || CF.prof || CF.cat || CF.tip || CF.player);
 // Player : un joueur (nom Discord) = les métiers de tous ses persos ; recettes relevées en jeu : seulement celles qu'ils
 // connaissent, sinon tout le métier (noms des métiers du jeu en français ramenés à ceux de la liste)
@@ -31,7 +61,13 @@ function craftPlayerScope() {
   const q = CF.player.toLowerCase();
   const units = memberUnits().filter(u => !String(u.name).startsWith("~"));
   const exact = units.filter(u => String(u.discord || "").toLowerCase() === q);
-  const chars = exact.length ? exact : units.filter(u => String(u.discord || "").toLowerCase().includes(q));
+  let chars = exact.length ? exact : units.filter(u => String(u.discord || "").toLowerCase().includes(q));
+  // aussi par nom de perso (joueur sans pseudo Discord connu) : ce perso, et tous ceux de son joueur s'il en a un
+  if (!exact.length) {
+    const byName = units.filter(u => String(u.name).toLowerCase().includes(q));
+    const tags = new Set(byName.map(u => u.discord).filter(Boolean));
+    chars = [...new Set([...chars, ...byName, ...units.filter(u => u.discord && tags.has(u.discord))])];
+  }
   const scope = { names: new Set(chars.map(u => u.name)), profs: new Set(), withRecipes: new Set() };
   for (const u of chars) {
     for (const p of asList(u.info && u.info.profs)) scope.profs.add(String(PROF_EN[p.n] || p.n).toLowerCase());
@@ -199,7 +235,7 @@ function renderCraftList() {
     let ph = "", pc = 0;
     // recettes visibles de chaque catégorie
     const cats = [];
-    for (const c of p.cats) {
+    for (const c of profCats(p)) {
       const rows = c.r.filter(r => rowMatches(p, c, r));
       // infobulle : seulement sur les recettes qui passent déjà les trois autres barres
       let shown = rows;
@@ -272,7 +308,7 @@ function craftSuggest(el) {
   else if (el.id === "cfCat") {
     // ordre logique : celui des catégories de la liste (ProfDB)
     const set = new Set();
-    CRAFTS.profs.filter(p => !CF.prof || has(p.n, CF.prof)).forEach(p => p.cats.forEach(c => { if (c.g) set.add(c.g); set.add(c.n); }));
+    CRAFTS.profs.filter(p => !CF.prof || has(p.n, CF.prof)).forEach(p => profCats(p).forEach(c => { if (c.g) set.add(c.g); set.add(c.n); }));
     opts = [...set];
   } else { list.hidden = true; return; }
   opts = opts.filter(o => !q || o.toLowerCase().includes(q));
@@ -337,7 +373,7 @@ document.addEventListener("contextmenu", e => {
   e.stopImmediatePropagation();
   const [pn, g] = el.dataset.cfgrp.split("|");
   const prof = CRAFTS.profs.find(p => p.n === pn);
-  const keys = (prof ? prof.cats : []).filter(c => c.g === g).map(c => catKey(prof, c));
+  const keys = (prof ? profCats(prof) : []).filter(c => c.g === g).map(c => catKey(prof, c));
   const anyOpen = keys.some(x => !craftCollapsed.has(x));
   keys.forEach(x => { if (anyOpen) craftCollapsed.add(x); else craftCollapsed.delete(x); });
   craftCollapsed.delete(el.dataset.cfcoll);
@@ -348,7 +384,7 @@ document.addEventListener("contextmenu", e => {
   if (!el || !CRAFTS) return;
   e.preventDefault();
   const prof = CRAFTS.profs.find(p => p.n === el.dataset.cfprof);
-  const keys = [...new Set((prof ? prof.cats : []).flatMap(c => [catKey(prof, c), c.g && "c:" + prof.n + ":" + c.g].filter(Boolean)))];
+  const keys = [...new Set((prof ? profCats(prof) : []).flatMap(c => [catKey(prof, c), c.g && "c:" + prof.n + ":" + c.g].filter(Boolean)))];
   const anyOpen = keys.some(x => !craftCollapsed.has(x));
   keys.forEach(x => { if (anyOpen) craftCollapsed.add(x); else craftCollapsed.delete(x); });
   craftCollapsed.delete(el.dataset.cfcoll);

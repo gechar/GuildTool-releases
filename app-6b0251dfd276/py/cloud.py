@@ -15,6 +15,7 @@ import json
 import os
 import gzip
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -86,6 +87,12 @@ def _http(url, body=None, headers=None, method=None, raw=None, timeout=30, binar
         raise CloudError(str(msg or "HTTP %s" % e.code))
     except urllib.error.URLError as e:
         raise CloudError("Network error: %s" % e.reason)
+
+
+# renouvellement de la session : un seul à la fois dans le processus (exe unique : l'appli et la synchro de fond ont
+# chacune leur Cloud, chargé du même fichier de session)
+_REFRESH_LOCK = threading.Lock()
+_TOKEN_KEYS = ("access", "refresh", "exp")
 
 
 class Cloud:
@@ -237,12 +244,36 @@ class Cloud:
         self.session.update({"access": tok["access_token"], "refresh": tok["refresh_token"],
                              "exp": time.time() + int(tok.get("expires_in", 3600)) - 120})
 
+    def _adopt_disk(self):
+        """Session renouvelée entre-temps par une autre connexion (synchro de fond, appli, autre exe) : jetons du fichier
+        repris. True si le fichier avait d'autres jetons que les miens."""
+        disk = self._load()
+        if disk.get("refresh") and disk.get("refresh") != self.session.get("refresh"):
+            self.session.update({k: disk[k] for k in _TOKEN_KEYS if k in disk})
+            return True
+        return False
+
     def access(self):
         if not self.logged:
             raise CloudError("Not logged in.")
         if time.time() > self.session.get("exp", 0):
-            self._apply_tokens(self._auth("token?grant_type=refresh_token", {"refresh_token": self.session["refresh"]}))
-            self.save()
+            # jeton de renouvellement à usage unique (Supabase) : réutiliser un ancien = « Invalid Refresh Token: Already
+            # Used » -> avant de renouveler, ceux du fichier s'ils sont plus récents ; refusé : fichier relu, un essai
+            with _REFRESH_LOCK:
+                if not (self._adopt_disk() and time.time() <= self.session.get("exp", 0)):
+                    try:
+                        self._apply_tokens(self._auth("token?grant_type=refresh_token", {"refresh_token": self.session["refresh"]}))
+                    except CloudError as e:
+                        if not self._adopt_disk():
+                            # session annulée par le serveur (jeton refusé pour de bon) : déconnecté, le bouton de
+                            # connexion revient au lieu d'une erreur à chaque synchro
+                            if "refresh token" in str(e).lower():
+                                self.logout()
+                                raise CloudError("Discord session expired: log in again.")
+                            raise
+                        if time.time() > self.session.get("exp", 0):
+                            self._apply_tokens(self._auth("token?grant_type=refresh_token", {"refresh_token": self.session["refresh"]}))
+                    self.save()
         return self.session["access"]
 
     def _discord(self):
