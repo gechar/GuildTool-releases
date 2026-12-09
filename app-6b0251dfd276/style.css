@@ -1918,3 +1918,19 @@ body.pg-settings .sub .subinfo, body.pg-settings .sub .subtitle { display: none;
 .helppop .hphead { border-bottom-color: rgba(255,163,31,.35); }
 .helppop .hphead b { color: #ffc24a; }
 .helppop .hpedit textarea:focus { border-color: #ffa31f; outline: none; }
+
+/* Post comp : joueurs à mentionner (liste déroulante à cases ; in / bench à droite, pour info) */
+.postppl { position: relative; }
+.pplbtn { display: flex; align-items: center; gap: 10px; width: 100%; height: 30px; padding: 0 10px; background: var(--input); border: 1px solid var(--border); color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+.pplbtn:hover { border-color: var(--hl); }
+.pplbtn b { margin-left: auto; color: var(--mute); font-weight: 600; }
+.pplbtn .car { width: 0; height: 0; border: 4px solid transparent; border-top-color: var(--mute); transform: translateY(2px); }
+.ppllist { position: absolute; left: 0; right: 0; top: 100%; z-index: 20; max-height: 280px; overflow-y: auto; background: #17181c; border: 1px solid var(--hl); padding: 3px 0; }
+.ppllist[hidden] { display: none; }
+#postModal .form label.pprow { display: flex; flex-direction: row; align-items: center; gap: 8px; padding: 4px 10px; margin: 0; font-weight: 600; cursor: pointer; }
+#postModal .form label.pprow:hover { background: var(--hover); }
+#postModal .form .pprow input { margin: 0; width: auto; flex: none; height: auto; padding: 0; }
+.pprow .ppn { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pprow .ppst { font-size: 11px; font-weight: 700; }
+.pprow .ppst.in { color: #5fd37a; }
+.pprow .ppst.bench { color: var(--mute); }

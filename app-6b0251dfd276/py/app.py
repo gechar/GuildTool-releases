@@ -29,7 +29,7 @@ import cloud
 import luaio
 import remote
 
-APP_VERSION = "2.36.5"
+APP_VERSION = "2.36.6"
 # addon du même numéro, joint à chaque release GitHub (package_addon.py) : installé par l'exe (update_addon)
 ADDON_ZIP_URL = "https://github.com/gechar/GuildTool-releases/releases/download/v%s/%s.zip"
 ADDON_ZIP = "GuildTool_ADDON"      # les 3 addons dans un seul zip de la release (depuis la 2.36.2)
